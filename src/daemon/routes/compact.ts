@@ -114,6 +114,20 @@ const compactingNow = new Map<string, InFlightCompaction>();
  */
 const ESTIMATED_SUMMARY_CALL_MS = 30_000;
 
+type SummaryEstimate = { calls: number; rawTokens: number };
+
+/** Leaf calls for the raw backlog outside the fresh tail, plus one condensed call. */
+async function estimateSummaryCalls(capture: SessionCapture, conversationId: number): Promise<SummaryEstimate> {
+  const backlog = await new CompactionEngine(capture.conversationStore, capture.summaryStore, compactEngineConfig())
+    .evaluateLeafTrigger(conversationId);
+  return { calls: Math.ceil(backlog.rawTokensOutsideTail / backlog.threshold) + 1, rawTokens: backlog.rawTokensOutsideTail };
+}
+
+type CaptureStage =
+  | { status: "completed"; messages: number }
+  | { status: "deferred"; reason: "no-capture-result" }
+  | { status: "failed"; reason: "invalid-source" | "capture-error" };
+
 function compactionKey(cwd: string, sessionId: string): string {
   return JSON.stringify([projectId(cwd), sessionId]);
 }
@@ -125,6 +139,24 @@ function compactionKey(cwd: string, sessionId: string): string {
 export function compactingSessionsFor(cwd: string): string[] {
   const id = projectId(cwd);
   return [...compactingNow.values()].filter((entry) => entry.projectId === id).map((entry) => entry.sessionId);
+}
+
+/**
+ * How long the live leaf trigger leaves a session alone after its unforced run failed,
+ * so a failing summarizer is not called again on every ingest.
+ */
+export const LIVE_COMPACTION_RETRY_MS = 10 * 60_000;
+const incrementalFailedAt = new Map<string, number>();
+
+/** Whether the live leaf trigger may start an unforced run for this session now. */
+export function liveCompactionAllowed(cwd: string, sessionId: string, now = Date.now()): boolean {
+  const key = compactionKey(cwd, sessionId);
+  if (compactingNow.has(key)) return false;
+  const failedAt = incrementalFailedAt.get(key);
+  if (failedAt === undefined) return true;
+  if (now - failedAt < LIVE_COMPACTION_RETRY_MS) return false;
+  incrementalFailedAt.delete(key);
+  return true;
 }
 
 /** Register an in-flight compaction; returns the release function. */
@@ -430,7 +462,8 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
     if (session_id === TIMELINE_SESSION_ID || workerExcluded(cwd, session_id, paths, transcript_path)) {
       reply(200, { summary: "", replayOutcome: "skipped", reason: session_id === TIMELINE_SESSION_ID ? "timeline-excluded" : "worker-excluded", }); return;
     }
-    const captureOnly = async () => {
+    // `measure`: also estimate the summary calls left for the session once captured.
+    const captureOnly = async (measure = false): Promise<{ outcome: CaptureStage; estimate?: SummaryEstimate }> => {
       try {
         // A summary for this session may own the project's queue while waiting on
         // an LLM. Capture must finish before the host's PreCompact deadline.
@@ -444,14 +477,16 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
           try {
             controller.signal.throwIfAborted();
           runLcmMigrations(db);
-            const captured = await captureForCompact(new SessionCapture(db, projectId(cwd), scrubber, paths), {
+            const sessionCapture = new SessionCapture(db, projectId(cwd), scrubber, paths);
+            const captured = await captureForCompact(sessionCapture, {
               sessionId: session_id, cwd, client, transcriptPath: transcript_path, signal: controller.signal,
             }, paths, log);
-            const outcome = captured
-              ? { status: "completed" as const, messages: captured.records.length }
-              : { status: "deferred" as const, reason: "no-capture-result" as const };
+            const outcome: CaptureStage = captured
+              ? { status: "completed", messages: captured.records.length }
+              : { status: "deferred", reason: "no-capture-result" };
             log.write("info", "precompact.capture", { cwd, session_id, ...outcome });
-            return outcome;
+            const estimate = captured && measure ? await estimateSummaryCalls(sessionCapture, captured.conversationId) : undefined;
+            return { outcome, estimate };
           } finally {
             db.close();
           }
@@ -459,13 +494,27 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
       } catch (err) {
         if (err instanceof CompactionDeadlineError) throw err;
         log.write("error", "precompact.capture_failed", { cwd, session_id, err });
-        return { status: "failed" as const, reason: err instanceof TranscriptSourceError ? "invalid-source" as const : "capture-error" as const };
+        return { outcome: { status: "failed", reason: err instanceof TranscriptSourceError ? "invalid-source" : "capture-error" } };
       }
     };
 
-    const skipBusy = async () => {
+    // `captured`: a Capture this request already ran, which must not run twice.
+    // A PreCompact that answers before its summary exists still tells the restore that
+    // follows it to replay the saved instructions; that restore cannot wait for the summary.
+    const markCompactedForRestore = async () => {
+      try {
+        await withProjectMutation(projectId(cwd), async () => {
+          const db = openStandaloneLcmConnection(projectDbPath(cwd, paths));
+          try { markSessionCompacted(db, session_id); } finally { db.close(); }
+        });
+      } catch (err) {
+        log.write("warn", "precompact.mark_failed", { cwd, session_id, err });
+      }
+    };
+
+    const skipBusy = async (captured?: CaptureStage) => {
       log.write("info", "compact.skipped", { cwd, session_id, reason: "project-busy" });
-      const captureOutcome = captureRequired ? await captureOnly() : undefined;
+      const captureOutcome = captureRequired ? captured ?? (await captureOnly()).outcome : undefined;
       if (captureRequired) log.write("info", "precompact.summary", { cwd, session_id, status: "skipped", reason: "busy" });
       if (captureRequired && captureOutcome) recordPrecompactStages({
         cwd, sessionId: session_id, client, operationId, capture: captureOutcome,
@@ -485,23 +534,43 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
 
     // Direct requests wait for this session's in-flight result. Deadline-bound
     // hooks and replay callers retain the busy outcome; required Capture still runs.
-    // A PreCompact with a reply budget waits out an incremental run while the budget
-    // still leaves a call for the residual, then summarizes that residual itself.
+    // A PreCompact with a reply budget waits out an incremental run when the run's
+    // estimated remainder still leaves a call for the residual, then summarizes that
+    // residual itself; otherwise it answers 202 at once and leaves the summary to the run.
+    // It captures before waiting: the transcript can be rewritten meanwhile (another
+    // PreCompact hook may fold rows not stored yet), and a waiter would store the rewrite.
     const key = compactionKey(cwd, session_id);
+    let earlyCapture: CaptureStage | undefined;
     for (let inFlight = compactingNow.get(key); inFlight; inFlight = compactingNow.get(key)) {
-      const waitMs = captureRequired && inFlight.incremental && typeof replyBudgetMs === "number"
-        ? replyBudgetMs - (Date.now() - startedAt) - ESTIMATED_SUMMARY_CALL_MS : 0;
-      if (waitMs > 0 && await settlesWithin(inFlight.finished, waitMs)) continue;
+      if (captureRequired && inFlight.incremental && typeof replyBudgetMs === "number" && !earlyCapture) {
+        const { outcome, estimate } = await captureOnly(true);
+        earlyCapture = outcome;
+        const waitMs = replyBudgetMs - (Date.now() - startedAt) - ESTIMATED_SUMMARY_CALL_MS;
+        if (outcome.status === "completed" && estimate) {
+          if (estimate.calls * ESTIMATED_SUMMARY_CALL_MS > waitMs) {
+            log.write("info", "precompact.deferred", { cwd, session_id, estimated_calls: estimate.calls,
+              raw_tokens: estimate.rawTokens, remaining_ms: waitMs + ESTIMATED_SUMMARY_CALL_MS, in_flight: true });
+            log.write("info", "precompact.summary", { cwd, session_id, status: "deferred", reason: "over-budget" });
+            recordPrecompactStages({ cwd, sessionId: session_id, client, operationId, capture: outcome,
+              summary: { status: "deferred", reason: "over-budget" } }, paths, log);
+            await markCompactedForRestore();
+            reply(202, { summary: "", captureOutcome: outcome, summaryOutcome: { status: "deferred", reason: "over-budget" } });
+            return;
+          }
+          if (await settlesWithin(inFlight.finished, waitMs)) continue;
+        }
+      }
       if (captureRequired || precompactVerified || skip_ingest) {
-        await skipBusy();
+        await skipBusy(earlyCapture);
         return;
       }
       await inFlight.finished;
     }
     if ((captureRequired || precompactVerified) && hasBlockingProjectWork(projectId(cwd))) {
-      await skipBusy();
+      await skipBusy(earlyCapture);
       return;
     }
+    const earlyMessages = earlyCapture?.status === "completed" ? earlyCapture.messages : 0;
     // Check and mark have no await between them, including after a waiter wakes.
     const releaseCompacting = markCompacting(session_id, cwd, !force);
 
@@ -556,6 +625,7 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
 
         return withProjectMutation(pid, async (lease) => {
         const db = getLcmConnection(dbPath);
+        let markedForRestore = false;
         try {
           controller.signal.throwIfAborted();
           runLcmMigrations(db);
@@ -588,7 +658,7 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
           }
           const captureOutcome = captureRequired
             ? captured
-              ? { status: "completed" as const, messages: captured.records.length }
+              ? { status: "completed" as const, messages: earlyMessages + captured.records.length }
               : { status: "deferred" as const, reason: "no-capture-result" as const }
             : undefined;
           const verification = (captured as TranscriptCaptureResult | undefined)?.verification;
@@ -642,14 +712,14 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
           }
 
           if (typeof replyBudgetMs === "number") {
-            const backlog = await new CompactionEngine(conversationStore, summaryStore, compactEngineConfig())
-              .evaluateLeafTrigger(conversation.conversationId);
-            // Leaf calls, plus one condensed call.
-            const estimatedCalls = Math.ceil(backlog.rawTokensOutsideTail / backlog.threshold) + 1;
+            const estimate = await estimateSummaryCalls(capture, conversation.conversationId);
             const remainingMs = replyBudgetMs - (Date.now() - startedAt);
-            if (estimatedCalls * ESTIMATED_SUMMARY_CALL_MS > remainingMs) {
-              log.write("info", "precompact.deferred", { cwd, session_id, estimated_calls: estimatedCalls,
-                raw_tokens: backlog.rawTokensOutsideTail, remaining_ms: remainingMs });
+            if (estimate.calls * ESTIMATED_SUMMARY_CALL_MS > remainingMs) {
+              log.write("info", "precompact.deferred", { cwd, session_id, estimated_calls: estimate.calls,
+                raw_tokens: estimate.rawTokens, remaining_ms: remainingMs });
+              // The restore that follows this PreCompact runs long before the summary ends.
+              markSessionCompacted(db, session_id);
+              markedForRestore = true;
               reply(202, { summary: "", captureOutcome, summaryOutcome: { status: "deferred", reason: "over-budget" } });
             }
           }
@@ -829,8 +899,9 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
             log.write("warn", "compact.meta_failed", { cwd, session_id, err });
           }
 
-          // Tell the restore that follows to replay the saved instructions.
-          markSessionCompacted(db, session_id);
+          // Tell the restore that follows to replay the saved instructions. Only a PreCompact
+          // or a forced run is followed by one; a deferred PreCompact marked before its reply.
+          if (!markedForRestore && (force || captureRequired || precompactVerified)) markSessionCompacted(db, session_id);
 
           const summaryMsg = compactResult.actionTaken
             ? buildCompactionMessage({
@@ -904,6 +975,7 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
         });
       }); // end enqueue
 
+      if (!force) incrementalFailedAt.delete(key);
       if (deadlineReplied) return;
       if (result.replayOutcome === "compacted" && "tokensBefore" in result) {
         log.write("info", "compact.done", { cwd, session_id, tokens_before: result.tokensBefore, tokens_after: result.tokensAfter });
@@ -929,6 +1001,7 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
     } catch (err) {
       if (err instanceof CompactionDeadlineError) return;
       log.write("error", "compact.failed", { cwd, session_id, err });
+      if (!force) incrementalFailedAt.set(key, Date.now());
       if (deadlineReplied) return;
       if (captureRequired) {
         if (captureOutcomeForError?.status !== "completed") {

@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -14,6 +14,7 @@ import { createLcmPaths } from "../../../src/lcm-paths.js";
 import { DaemonClient } from "../../../src/daemon/client.js";
 import { clearReplayState, createReplayRun, replaySessionsToClear } from "../../../src/replay-resume.js";
 import { EventsDb } from "../../../src/hooks/events-db.js";
+import { wasSessionJustCompacted } from "../../../src/db/session-compactions.js";
 import { eventsDbPath } from "../../../src/db/events-path.js";
 
 const paths = createLcmPaths(lcmHome());
@@ -61,7 +62,9 @@ import { createOmpProcessSummarizer } from "../../../src/llm/omp-process.js";
 import { createAnthropicSummarizer } from "../../../src/llm/anthropic.js";
 import { createOpenAISummarizer } from "../../../src/llm/openai.js";
 import { scheduleProjectLanguageDetection } from "../../../src/daemon/project-language.js";
-import { createCompactHandler, buildCompactionMessage, markCompacting } from "../../../src/daemon/routes/compact.js";
+import {
+  createCompactHandler, buildCompactionMessage, markCompacting, liveCompactionAllowed, LIVE_COMPACTION_RETRY_MS,
+} from "../../../src/daemon/routes/compact.js";
 import { createIngestHandler } from "../../../src/daemon/routes/ingest.js";
 import { createReplayResetHandler } from "../../../src/daemon/routes/replay-reset.js";
 import { enqueue } from "../../../src/daemon/project-queue.js";
@@ -1808,6 +1811,15 @@ describe("PreCompact reply budget", () => {
     return { res, replied: replied.promise };
   }
 
+  function justCompacted(cwd: string, sessionId: string): boolean {
+    const db = new DatabaseSync(projectDbPath(cwd, paths));
+    try {
+      return wasSessionJustCompacted(db, sessionId);
+    } finally {
+      db.close();
+    }
+  }
+
   it("answers 202 after Capture when the estimated summary cannot fit, then finishes the summary", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "lcm-precompact-deferred-"));
     dirs.push(cwd);
@@ -1831,6 +1843,8 @@ describe("PreCompact reply budget", () => {
         summaryOutcome: { status: "deferred", reason: "over-budget" },
       });
       expect(await readMessageCount(cwd, "deferred")).toBe(20);
+      // The restore after this PreCompact runs while the summary is still being written.
+      expect(justCompacted(cwd, "deferred")).toBe(true);
     } finally {
       resume.resolve();
       await compacting;
@@ -1884,6 +1898,8 @@ describe("PreCompact reply budget", () => {
       }));
       expect((await replied).body).toMatchObject({ replayOutcome: "no_work" });
       expect(summarize).not.toHaveBeenCalled();
+      // No restore follows an unforced run, so it must not claim the session was just compacted.
+      expect(justCompacted(cwd, "unforced")).toBe(false);
     } finally {
       vi.unstubAllEnvs();
     }
@@ -1934,21 +1950,104 @@ describe("PreCompact reply budget", () => {
     }
   }, 15_000);
 
-  it("keeps the busy skip when the budget leaves no room to wait for an incremental run", async () => {
+  it("captures before waiting for an incremental run, so a transcript rewritten meanwhile is not stored", async () => {
     vi.stubEnv("LCM_LEAF_CHUNK_TOKENS", "1000");
-    const run = await startIncrementalRun("no-room-incremental");
+    const run = await startIncrementalRun("capture-before-wait");
     try {
+      const before = await readMessageCount(run.cwd, "capture-before-wait");
       const { res, replied } = replyRecorder();
-      await run.handler({} as any, res, JSON.stringify({
-        session_id: "no-room-incremental", cwd: run.cwd, transcript_path: run.transcriptPath,
-        capture_required: true, reply_budget_ms: 20_000,
+      const precompact = run.handler({} as any, res, JSON.stringify({
+        session_id: "capture-before-wait", cwd: run.cwd, transcript_path: run.transcriptPath,
+        capture_required: true, reply_budget_ms: 600_000,
       }));
-      const reply = await replied;
-      expect(reply.body.captureOutcome).toMatchObject({ status: "completed", messages: 1 });
-      expect(reply.body.summaryOutcome).toMatchObject({ status: "skipped", reason: "busy" });
+      // While the PreCompact waits for the run, the tail it was asked to capture is stored.
+      await vi.waitFor(async () => expect(await readMessageCount(run.cwd, "capture-before-wait")).toBe(before + 1),
+        { timeout: 5_000, interval: 50 });
+      // A parallel PreCompact hook then folds that row in the transcript.
+      const folded = "[tokenade:elided 9 tokens on cold resume — recover: tokenade expand-ref 0123456789ab]";
+      writeFileSync(run.transcriptPath, readFileSync(run.transcriptPath, "utf8").replace("tail after the incremental run", folded));
+      run.resume.resolve();
+      await run.incremental;
+      await replied;
+      await precompact;
+      const contents = await readMessageContents(run.cwd, "capture-before-wait");
+      expect(contents).toContain("tail after the incremental run");
+      expect(contents).not.toContain(folded);
     } finally {
       run.resume.resolve();
       await run.incremental;
+      vi.unstubAllEnvs();
+    }
+  }, 15_000);
+
+  it.each([20_000, 100_000])("answers 202 at once when an incremental run cannot finish within a %i ms budget", async (budget) => {
+    vi.stubEnv("LCM_LEAF_CHUNK_TOKENS", "1000");
+    const sessionId = `no-room-incremental-${budget}`;
+    const run = await startIncrementalRun(sessionId);
+    try {
+      const { res, replied } = replyRecorder();
+      const begin = Date.now();
+      await run.handler({} as any, res, JSON.stringify({
+        session_id: sessionId, cwd: run.cwd, transcript_path: run.transcriptPath,
+        capture_required: true, reply_budget_ms: budget,
+      }));
+      const reply = await replied;
+      // The run's remainder is several calls; waiting for it would only end in the busy skip.
+      expect(Date.now() - begin).toBeLessThan(5_000);
+      expect(reply.status).toBe(202);
+      expect(reply.body.captureOutcome).toMatchObject({ status: "completed", messages: 1 });
+      expect(reply.body.summaryOutcome).toMatchObject({ status: "deferred", reason: "over-budget" });
+      expect(justCompacted(run.cwd, sessionId)).toBe(true);
+      const observations = new EventsDb(eventsDbPath(run.cwd, paths));
+      try {
+        expect(observations.getHookObservationSummary(sessionId)).toEqual(expect.arrayContaining([
+          expect.objectContaining({ operation: "capture", status: "completed", count: 1 }),
+          expect.objectContaining({ operation: "summary", status: "deferred", reason: "over-budget", count: 1 }),
+        ]));
+      } finally {
+        observations.close();
+      }
+    } finally {
+      run.resume.resolve();
+      await run.incremental;
+      vi.unstubAllEnvs();
+    }
+  }, 15_000);
+
+  it("backs the live leaf trigger off a session whose unforced run failed", async () => {
+    vi.stubEnv("LCM_LEAF_CHUNK_TOKENS", "1000");
+    try {
+      const cwd = mkdtempSync(join(tmpdir(), "lcm-live-failing-"));
+      dirs.push(cwd);
+      const failing = async () => { throw new Error("summarizer unavailable"); };
+      const config = makeConfig("openai");
+      config.compaction.liveLeafTrigger = true;
+      for (const [sessionId, force] of [["live-failing", false], ["forced-failing", true]] as const) {
+        const transcriptPath = writeBacklog(cwd, sessionId);
+        vi.mocked(createOpenAISummarizer).mockReturnValueOnce(failing);
+        const { res, replied } = replyRecorder();
+        await createCompactHandler(config, paths)({} as any, res, JSON.stringify({ session_id: sessionId, cwd, transcript_path: transcriptPath, force }));
+        expect((await replied).status).toBe(500);
+      }
+      // A failed forced run is not the trigger's, and does not hold the trigger back.
+      expect(liveCompactionAllowed(cwd, "forced-failing")).toBe(true);
+      expect(liveCompactionAllowed(cwd, "live-failing")).toBe(false);
+
+      const transcriptPath = join(cwd, "live-failing.jsonl");
+      const ingest = async () => {
+        appendFileSync(transcriptPath, Array.from({ length: 10 }, (_, index) => JSON.stringify({
+          message: { role: index % 2 ? "assistant" : "user", content: `more ${index} ${"content for compaction ".repeat(100)}` },
+        })).join("\n") + "\n");
+        const requestCompaction = vi.fn();
+        await createIngestHandler(config, paths, undefined, undefined, requestCompaction)({} as any, mockRes().res, JSON.stringify({
+          session_id: "live-failing", cwd, transcript_path: transcriptPath,
+        }));
+        return requestCompaction.mock.calls.length;
+      };
+      expect(await ingest()).toBe(0);
+      expect(liveCompactionAllowed(cwd, "live-failing", Date.now() + LIVE_COMPACTION_RETRY_MS)).toBe(true);
+      expect(await ingest()).toBe(1);
+    } finally {
       vi.unstubAllEnvs();
     }
   }, 15_000);
