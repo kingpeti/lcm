@@ -108,6 +108,20 @@ function subagentCounts(total: number): SubagentCounts {
   };
 }
 
+/**
+ * The caught-up check opens each discovered path as it is, where a capture first resolves and
+ * vets it. Discovery follows no link below a session's `subagents` folder, so whether one
+ * subagent resolves to itself settles it for the folders above all of them.
+ */
+function locatedInPlace(cwd: string, sub: DiscoveredSubagentTranscript | undefined): boolean {
+  if (!sub) return false;
+  try {
+    return transcriptSource(undefined).locate({ sessionId: sub.sessionId, cwd, transcriptPath: sub.path }) === sub.path;
+  } catch {
+    return false; // refused: each capture then reports it as before
+  }
+}
+
 async function ingestAllSubagents(
   db: DatabaseSync, cwd: string, pid: string, scrubber: ScrubEngine, subagents: DiscoveredSubagentTranscript[],
   parentSessionId: string, paths: LcmPaths,
@@ -118,7 +132,7 @@ async function ingestAllSubagents(
   const counts = subagentCounts(subagents.length);
   // Without a worker row no capture is refused or excluded, so a capture that reads nothing
   // writes nothing. A recorded failure is cleared only by capturing again.
-  const precheck = !new WorkerStore(db).hasRows();
+  const precheck = !new WorkerStore(db).hasRows() && locatedInPlace(cwd, subagents[0]);
   const recorded = precheck ? recordedSubagentGuardPaths(cwd, paths) : new Set<string>();
   for (const sub of subagents) {
     const fingerprint = subagentGuardFingerprint(sub.path);
