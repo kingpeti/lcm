@@ -2243,6 +2243,55 @@ describe("PreCompact reply budget", () => {
     }
   }, 15_000);
 
+  it("leaves the live leaf trigger on for a session whose unforced run stopped on a changed source", async () => {
+    vi.stubEnv("LCM_LEAF_CHUNK_TOKENS", "1000");
+    try {
+      const cwd = mkdtempSync(join(tmpdir(), "lcm-live-changed-"));
+      dirs.push(cwd);
+      const transcriptPath = writeBacklog(cwd, "live-changed");
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      vi.mocked(createOpenAISummarizer).mockReturnValueOnce(async () => {
+        entered.resolve();
+        await resume.promise;
+        return "summary";
+      });
+      const config = makeConfig("openai");
+      config.compaction.liveLeafTrigger = true;
+      const events: string[] = [];
+      const log = { ...noopDaemonLog, write: (_level: string, event: string) => { events.push(event); } };
+      const { res, replied } = replyRecorder();
+      const compacting = createCompactHandler(config, paths, undefined, log)({} as any, res, JSON.stringify({
+        session_id: "live-changed", cwd, transcript_path: transcriptPath, force: false,
+      }));
+      try {
+        await entered.promise;
+        // A writer that skips the session guard clears the conversation while the model runs.
+        await withProjectMutation(projectId(cwd), async () => {
+          const db = new DatabaseSync(projectDbPath(cwd, paths));
+          try {
+            const { conversation_id } = db.prepare("SELECT conversation_id FROM conversations WHERE session_id = 'live-changed'").get() as { conversation_id: number };
+            db.exec("BEGIN IMMEDIATE");
+            clearConversationForRebuild(db, conversation_id, "live-changed");
+            db.exec("COMMIT");
+          } finally { db.close(); }
+        });
+      } finally {
+        resume.resolve();
+        await compacting;
+      }
+      const reply = await replied;
+      expect(reply.status).toBe(200);
+      expect(reply.body).toMatchObject({ replayOutcome: "skipped", reason: "source-changed" });
+      expect(events).toContain("compact.source_changed");
+      expect(events).not.toContain("compact.failed");
+      // A changed source is no failing summarizer: the next ingest may trigger the session again.
+      expect(liveCompactionAllowed(cwd, "live-changed")).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }, 15_000);
+
   it("logs each summarizer call's timing", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "lcm-call-timing-"));
     dirs.push(cwd);
