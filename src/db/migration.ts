@@ -799,6 +799,53 @@ function removePassiveIntentLabelsOnce(db: DatabaseSync, fts5Available: boolean)
   }
 }
 
+// Migrations run inside daemon requests, so a large store catches up over several runs
+// instead of holding the event loop: indexing 220k messages (1.4 GB) at once took 50 s,
+// 500 per run took 0.14 s at the median.
+const MESSAGES_FTS_BACKFILL_BATCH = 500;
+
+/**
+ * Index messages that capture stored while the runtime lacked FTS5, a batch per run from
+ * a persisted cursor, with the content capture indexes: the text plus its calls' inputs.
+ */
+function backfillMessagesFts(db: DatabaseSync, recreated: boolean): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS messages_fts_backfill (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    after_message_id INTEGER NOT NULL DEFAULT 0,
+    completed_at TEXT
+  )`);
+  // A new index starts over from the first message, whatever an earlier one reached.
+  const state = recreated ? undefined : db.prepare("SELECT after_message_id AS afterId, completed_at AS completedAt FROM messages_fts_backfill WHERE id = 1")
+    .get() as { afterId: number; completedAt: string | null } | undefined;
+  if (state?.completedAt) return;
+
+  const afterId = state?.afterId ?? 0;
+  const missing = db.prepare(`SELECT message_id AS id FROM messages m
+    WHERE m.message_id > ? AND NOT EXISTS (SELECT 1 FROM messages_fts WHERE rowid = m.message_id)
+    ORDER BY m.message_id LIMIT ?`).all(afterId, MESSAGES_FTS_BACKFILL_BATCH) as Array<{ id: number }>;
+  const lastId = missing.at(-1)?.id ?? afterId;
+  // Each statement commits on its own: a batch repeated after a crash, or run by another
+  // connection, skips the rows already indexed.
+  if (missing.length > 0) {
+    db.prepare(`INSERT INTO messages_fts(rowid, content)
+      SELECT m.message_id, m.content || COALESCE(char(10) || (
+        SELECT group_concat(input, char(10)) FROM transcript_tool_calls WHERE message_id = m.message_id
+      ), '')
+      FROM messages m WHERE m.message_id BETWEEN ? AND ?
+        AND NOT EXISTS (SELECT 1 FROM messages_fts WHERE rowid = m.message_id)`).run(missing[0].id, lastId);
+  }
+  db.prepare(`INSERT OR REPLACE INTO messages_fts_backfill (id, after_message_id, completed_at)
+    VALUES (1, ?, CASE WHEN ? THEN datetime('now') END)`).run(lastId, missing.length < MESSAGES_FTS_BACKFILL_BATCH ? 1 : 0);
+}
+
+/** Have the next FTS5 migration index a message that capture stored without its full-text row. */
+export function reopenMessagesFtsBackfill(db: DatabaseSync, messageId: number): void {
+  // Without the table, the next FTS5 migration scans every message anyway.
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts_backfill'").get()) return;
+  db.prepare(`UPDATE messages_fts_backfill SET completed_at = NULL,
+    after_message_id = CASE WHEN completed_at IS NULL THEN min(after_message_id, ?1) ELSE ?1 END`).run(messageId - 1);
+}
+
 export interface LcmMigrationOptions {
   fts5Available?: boolean;
   /** Override for `~/.claude/projects` — tests only, so the backfill never walks the real disk. */
@@ -1213,37 +1260,24 @@ function runLcmMigrationsInner(db: DatabaseSync, options?: LcmMigrationOptions):
   backfillPromotedTagsOnce(db, true);
   removePassiveIntentLabelsOnce(db, true);
 
-  // FTS5 virtual tables for full-text search (cannot use IF NOT EXISTS, so check manually)
-  const hasFts = db
-    .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='messages_fts'")
-    .get();
-
-  if (hasFts) {
-    // Check for stale schema: external-content FTS tables with content_rowid cause errors.
-    // Drop and recreate as standalone FTS if the old schema is detected.
-    const ftsSchema = (
-      db
-        .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='messages_fts'")
-        .get() as { sql: string } | undefined
-    )?.sql;
-    if (ftsSchema && ftsSchema.includes("content_rowid")) {
-      db.exec("DROP TABLE messages_fts");
-      db.exec(`
-        CREATE VIRTUAL TABLE messages_fts USING fts5(
-          content,
-          tokenize='porter unicode61'
-        );
-        INSERT INTO messages_fts(rowid, content) SELECT message_id, content FROM messages;
-      `);
-    }
-  } else {
+  // FTS5 virtual tables for full-text search (cannot use IF NOT EXISTS, so check manually).
+  // External-content FTS tables with content_rowid cause errors: recreate them standalone.
+  const messagesFtsSql = (
+    db
+      .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='messages_fts'")
+      .get() as { sql: string } | undefined
+  )?.sql;
+  const recreateMessagesFts = messagesFtsSql === undefined || messagesFtsSql.includes("content_rowid");
+  if (recreateMessagesFts) {
     db.exec(`
+      DROP TABLE IF EXISTS messages_fts;
       CREATE VIRTUAL TABLE messages_fts USING fts5(
         content,
         tokenize='porter unicode61'
       );
     `);
   }
+  backfillMessagesFts(db, recreateMessagesFts);
 
   const summariesFtsInfo = db
     .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='summaries_fts'")

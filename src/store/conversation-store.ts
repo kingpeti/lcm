@@ -5,6 +5,7 @@ import { CommitStore } from "./commit-store.js";
 import { ToolLessonStore } from "../promotion/tool-lessons.js";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { parseSqliteDate } from "../db/sqlite-date.js";
+import { reopenMessagesFtsBackfill } from "../db/migration.js";
 import { createHash, randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import {
@@ -824,6 +825,7 @@ export class ConversationStore {
         .run(messageId, content);
     } catch {
       // Full-text indexing is optional. Message persistence must still succeed.
+      reopenMessagesFtsBackfill(this.db, messageId);
     }
   }
 
