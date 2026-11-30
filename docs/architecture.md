@@ -394,6 +394,50 @@ before writing, and retains the guard in CLI children.
 Both `lcmHome` and `createLcmPaths` refuse that protected root and its descendants,
 including symlinked ancestors, while the guard is active.
 
+### Store verification
+
+`lcm verify` (`src/doctor/store-verify.ts`) checks the current project's store, or
+every store with `--all`. It opens each `db.sqlite` read-only, runs no migration,
+and reads every check from one read transaction. Under WAL that snapshot never
+blocks the daemon's writer, so it is safe while the daemon runs; a long `--full`
+run only delays WAL checkpoints until it ends. Compaction writes a summary and its
+source links in separate statements, so a snapshot taken between them shows that
+summary under D2 and C3; run again before acting on one. It is a CLI command only,
+never an MCP tool.
+
+| Check | Fails or warns on | Severity |
+|---|---|---|
+| S1 | `PRAGMA quick_check` (`integrity_check` with `--full`) problems | fail |
+| S2 | `PRAGMA foreign_key_check` rows | fail |
+| D1 | `summary_messages` or `summary_parents` links into another conversation | fail |
+| D2 | leaf summaries without source messages, condensed summaries without source summaries | fail |
+| D3 | `summary_parents` links whose source is not shallower than the summary | warn |
+| D4 | summaries that reach themselves through `summary_parents` | fail |
+| C1 | context items pointing at another conversation's message or summary | fail |
+| C2 | messages its context covers zero or several times (`countContextCoverage`) | fail |
+| C3 | orphan summaries (`getOrphanSummaryIds`, as `lcm doctor` reports) | warn |
+| F1 | `messages_fts`, `summaries_fts` or `promoted_fts` rows missing or without a source row | warn |
+| T1 | transcript cursors past the end of the same file (stat only, no transcript read) | warn |
+
+Lineage and context checks leave timeline conversations out, as their summaries cite
+other conversations. SQLite 3.44 and later check FTS5 indexes inside both pragmas; FTS5's
+own `'integrity-check'` command is a write, which a read-only connection refuses. On a
+runtime without FTS5, S1 warns `FTS index not checked` and F1 is skipped. A check whose
+tables a store lacks reports `skipped: schema lacks …`. T1 counts vanished and replaced
+transcripts without warning: capture re-reads a replaced transcript from the start, and
+a vanished one has nothing left to read.
+
+The warn checks cover states that lose no stored data. F1 finds messages captured while
+the daemon ran on a runtime without FTS5: they stay out of search, because migration
+later creates `messages_fts` without indexing existing rows. C3 orphans are unreachable
+from context but kept, as `lcm doctor` reports them. D3 stays a warning because the
+legacy depth backfill (`backfillSummaryDepths`) assigns depths to existing rows.
+
+`--json` prints the report with per-check counts and timings. The exit code is 0 when
+every check passes or is skipped, 1 on any failure and 2 on warnings only. With no
+store to verify (the current project has none, or `--all` finds none, as under a
+mistyped `LCM_HOME`) it prints an error and exits 1, so a gate never passes unchecked.
+
 ## Compaction lifecycle
 
 ### Ingestion
