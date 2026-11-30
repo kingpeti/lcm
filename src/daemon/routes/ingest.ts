@@ -26,6 +26,7 @@ import { noopDaemonLog, type DaemonLog } from "../log.js";
 import { enqueue, withProjectMutation } from "../project-queue.js";
 import { holdSessionCompaction, liveCompactionAllowed } from "./compact.js";
 import { CompactionEngine, compactEngineConfig } from "../../compaction.js";
+import { compileCaptureRules, noCompactRule } from "../../capture-exclusion.js";
 import { backupProjectDatabase } from "../../claude-rebuild.js";
 import { applyCutRowRepair, planCutRowRepair, type CutRepairClient } from "../../cut-row-repair.js";
 import { SessionCapture, STRUCTURED_INGEST_SHAPE, isSessionComplete, type CaptureInput, type CaptureResult, type TranscriptCaptureResult } from "../../capture.js";
@@ -276,6 +277,7 @@ export function createIngestHandler(
   /** Sends an unawaited `/compact` request for a live session; see `compaction.liveLeafTrigger`. */
   requestCompaction: (body: Record<string, unknown>) => void = () => {},
 ): RouteHandler {
+  const captureRules = compileCaptureRules(config.capture?.rules ?? []);
   return async (_req, res, body) => {
     const input = JSON.parse(body || "{}") as IngestInput;
     const { session_id } = input;
@@ -402,6 +404,13 @@ export function createIngestHandler(
           if (config.compaction.liveLeafTrigger && input.source !== "import" && input.replay !== true) {
             leafBacklogDue = (await new CompactionEngine(capture.conversationStore, capture.summaryStore, compactEngineConfig())
               .evaluateLeafTrigger(conversationId)).shouldCompact;
+            const rule = leafBacklogDue && captureRules.length > 0
+              ? noCompactRule(captureRules, await capture.conversationStore.getConversation(conversationId))
+              : undefined;
+            if (rule) {
+              leafBacklogDue = false;
+              log.write("info", "compact.skipped", { cwd, session_id, reason: "no-compact-rule", rule, by: "live-trigger" });
+            }
           }
           const totalRedacted = totalCounts.gitleaks + totalCounts.builtIn + totalCounts.global + totalCounts.project;
           const redactionCategories: string[] = [];

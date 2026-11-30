@@ -143,6 +143,21 @@ function insertContextItem(
 }
 
 describe("findUncompacted", () => {
+  it("carries the sidecar attribution capture.rules match, and still scans a database older than it read-only", () => {
+    const { paths, cwd, db } = makeProject();
+    const subagent = createConversation(db, "agent-wf", "2026-01-01");
+    db.prepare("UPDATE conversations SET parent_session_id = 'parent', subagent_type = 'workflow-subagent', subagent_desc = 'check links' WHERE conversation_id = ?")
+      .run(subagent);
+    insertContextItem(db, subagent, 0, "message", insertMessage(db, subagent, 0, 20));
+    expect(findUncompacted(paths, 10, false, cwd)).toEqual([
+      expect.objectContaining({ sessionId: "agent-wf", subagentType: "workflow-subagent", subagentDesc: "check links" }),
+    ]);
+    for (const column of ["parent_session_id", "subagent_type", "subagent_desc"]) db.exec(`ALTER TABLE conversations DROP COLUMN ${column}`);
+    expect(findUncompacted(paths, 10, true, cwd)).toEqual([
+      expect.objectContaining({ sessionId: "agent-wf", subagentType: null, subagentDesc: null }),
+    ]);
+  });
+
   it("keeps ordinary batch compaction to wholly raw conversations", () => {
     const { paths, cwd, db } = makeProject();
 

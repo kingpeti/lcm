@@ -30,6 +30,14 @@ describe("loadDaemonConfig", () => {
     expect(c.version).toBe(1);
   });
 
+  it("has no capture rules by default, keeps valid ones and throws on a bad one", () => {
+    expect(loadDaemonConfig("/nonexistent/config.json").capture.rules).toEqual([]);
+    const rules = [{ name: "wf-all", agentType: "workflow-subagent", action: "noCompact" }];
+    expect(loadDaemonConfig("/nonexistent/config.json", { capture: { rules } }).capture.rules).toEqual(rules);
+    expect(() => loadDaemonConfig("/nonexistent/config.json", { capture: { rules: [{ name: "wf-all", action: "noCompact" }] } }))
+      .toThrow("capture.rules[0] needs agentType or description");
+  });
+
   it("merges partial config over defaults", () => {
     const c = loadDaemonConfig("/nonexistent/config.json", { daemon: { port: 4000 } });
     expect(c.daemon.port).toBe(4000);

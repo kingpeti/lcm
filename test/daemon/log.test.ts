@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openDaemonLog, readDaemonLog, type DaemonLogOptions } from "../../src/daemon/log.js";
-import { checkDaemonLog } from "../../src/doctor/daemon-log-check.js";
+import { checkDaemonLog, checkNoCompactRules } from "../../src/doctor/daemon-log-check.js";
 import { createDaemon, type DaemonInstance } from "../../src/daemon/server.js";
 import { loadDaemonConfig } from "../../src/daemon/config.js";
 import { createIngestHandler } from "../../src/daemon/routes/ingest.js";
@@ -246,6 +246,18 @@ describe("daemon log", () => {
   });
 
   describe("doctor check", () => {
+    it("counts per rule the sessions capture.rules kept automatic compaction off", () => {
+      const opts = options();
+      const log = openDaemonLog(opts);
+      log.write("info", "compact.skipped", { session_id: "s1", reason: "no_work" });
+      expect(checkNoCompactRules(home)).toBeUndefined();
+      log.write("info", "compact.skipped", { session_id: "agent-a", reason: "no-compact-rule", rule: "wf-all", by: "live-trigger" });
+      log.write("info", "compact.skipped", { reason: "no-compact-rule", rule: "wf-all", by: "sweep", sessions: 4 });
+      log.write("info", "compact.skipped", { reason: "no-compact-rule", rule: "review", by: "sweep", sessions: 2 });
+      expect(checkNoCompactRules(home)).toEqual({ name: "no-compact-rules", category: "Daemon", status: "pass",
+        message: "automatic compaction skipped by capture.rules (24h) — wf-all: 5, review: 2" });
+    });
+
     it("reports errors only when the log proves continuity", () => {
       const opts = options();
       const log = openDaemonLog(opts);

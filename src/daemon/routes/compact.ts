@@ -20,6 +20,7 @@ import { EventsDb } from "../../hooks/events-db.js";
 import { withHookWrite } from "../../hooks/write-admission.js";
 import { eventsDbPath } from "../../db/events-path.js";
 import { CompactionEngine, compactEngineConfig, COMPACT_TOKEN_BUDGET } from "../../compaction.js";
+import { compileCaptureRules, noCompactRule } from "../../capture-exclusion.js";
 import { TranscriptSourceError } from "../../transcript-source.js";
 import type { LcmSummarizeFn } from "../../llm/types.js";
 import { acceptSummaryText } from "../../llm/summary-rejection.js";
@@ -357,6 +358,7 @@ function recordPrecompactStages(
 
 export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs?: SummarizeJobStore, log: DaemonLog = noopDaemonLog): RouteHandler {
   const summarizerCache = new Map<EffectiveProvider, Promise<LcmSummarizeFn | null>>();
+  const captureRules = compileCaptureRules(config.capture?.rules ?? []);
 
   const getSummarizer = (provider: EffectiveProvider): Promise<LcmSummarizeFn | null> => {
     let cached = summarizerCache.get(provider);
@@ -684,6 +686,14 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
             };
           }
           const conversation = captured ?? await capture.write({ sessionId: session_id, messages: [] });
+          // An unforced run is automatic; a noCompact rule leaves the captured history raw.
+          const rule = force || captureRules.length === 0
+            ? undefined
+            : noCompactRule(captureRules, await conversationStore.getConversation(conversation.conversationId));
+          if (rule) return {
+            summary: "", replayOutcome: "skipped", reason: "no-compact-rule", rule,
+            ...(captureRequired ? { captureOutcome, summaryOutcome: { status: "skipped" as const, reason: "no-compact-rule" } } : {}),
+          };
 
           // Check if there's anything to compact
           const tokenCount = await summaryStore.getContextTokenCount(conversation.conversationId);
@@ -979,6 +989,8 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
       if (deadlineReplied) return;
       if (result.replayOutcome === "compacted" && "tokensBefore" in result) {
         log.write("info", "compact.done", { cwd, session_id, tokens_before: result.tokensBefore, tokens_after: result.tokensAfter });
+      } else if ("rule" in result) {
+        log.write("info", "compact.skipped", { cwd, session_id, reason: "no-compact-rule", rule: result.rule, by: "unforced" });
       } else {
         log.write("info", "compact.skipped", { cwd, session_id, reason: result.replayOutcome });
       }

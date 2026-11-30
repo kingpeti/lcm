@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import type { DaemonConfig } from "../../../src/daemon/config.js";
 import type { UncompactedConversation } from "../../../src/batch-compact.js";
 import type { LcmPaths } from "../../../src/lcm-paths.js";
+import { noopDaemonLog, type DaemonLog } from "../../../src/daemon/log.js";
 
 type Scan = (paths: LcmPaths, minTokens: number, cwd: string, sessionStart: { freshTailCount: number }) => Promise<UncompactedConversation[]>;
 const scan = vi.fn<Scan>();
@@ -42,6 +43,8 @@ function conv(overrides: Partial<UncompactedConversation>): UncompactedConversat
     sourceMessages: 10,
     sourceTokens: 20000,
     updatedAt: "2026-01-01T00:00:00Z",
+    subagentType: null,
+    subagentDesc: null,
     ...overrides,
   };
 }
@@ -176,6 +179,26 @@ describe("POST /session-start-compact", () => {
 
     resolveScan([]);
     await settled();
+  });
+
+  it("passes over subagents a noCompact rule matches before the cap, logging one count per rule", async () => {
+    scan.mockResolvedValue([
+      conv({ sessionId: "agent-wf-1", updatedAt: "2025-01-01T00:00:00Z", subagentType: "workflow-subagent" }),
+      conv({ sessionId: "agent-wf-2", updatedAt: "2025-01-02T00:00:00Z", subagentType: "workflow-subagent" }),
+      conv({ sessionId: "agent-explore", updatedAt: "2025-01-03T00:00:00Z", subagentType: "Explore" }),
+      conv({ sessionId: "parent", updatedAt: "2025-01-04T00:00:00Z" }),
+    ]);
+    const config = { ...baseConfig(), capture: { rules: [{ name: "wf-all", agentType: "workflow-subagent", action: "noCompact" }] } } as DaemonConfig;
+    const log = { ...noopDaemonLog, write: vi.fn<DaemonLog["write"]>() };
+    const handler = createSessionStartCompactHandler(config, 4242, paths, log);
+    const { res } = respond();
+    await handler({} as never, res, JSON.stringify({ cwd: dir, session_id: "starting" }));
+    await settled();
+    expect(fireCompactRequest.mock.calls.map(([, body]) => (body as { session_id: string }).session_id)).toEqual(["agent-explore", "parent"]);
+    expect(log.write).toHaveBeenCalledWith("info", "compact.sweep", expect.objectContaining({ candidates: 4, eligible: 2 }));
+    expect(log.write).toHaveBeenCalledWith("info", "compact.skipped", {
+      cwd: validateCwd(dir), reason: "no-compact-rule", rule: "wf-all", by: "sweep", sessions: 2,
+    });
   });
 
   it("propagates the configured fresh tail count to the scanner", async () => {

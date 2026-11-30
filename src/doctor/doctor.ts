@@ -19,7 +19,7 @@ import { BUILD_ID, PKG_VERSION } from "../daemon/version.js";
 import { cliEntrypoint } from "../cli-entrypoint.js";
 import { daemonOwnership } from "../daemon/lifecycle.js";
 import { repairCommand } from "../hooks/fail-open.js";
-import { checkDaemonLog, type LiveLog } from "./daemon-log-check.js";
+import { checkDaemonLog, checkNoCompactRules, type LiveLog } from "./daemon-log-check.js";
 import type { LogState } from "../daemon/log.js";
 import { readFunctionHookSnapshots, readOmpHookSnapshots } from "./hook-snapshots.js";
 import { readHookOutcomeLog } from "./hook-outcome-log.js";
@@ -586,6 +586,8 @@ export async function runDoctor(overrides?: Partial<DoctorDeps>, verbose = false
 
   // Asked again here: the checks above may have restarted or started the daemon.
   results.push(checkDaemonLog(deps.lcmHome, await liveLogState(deps, config.port)));
+  const noCompactRules = checkNoCompactRules(deps.lcmHome);
+  if (noCompactRules) results.push(noCompactRules);
 
   // ── Settings ──
   const settingsPath = join(deps.homedir, ".claude", "settings.json");

@@ -58,3 +58,22 @@ export function checkDaemonLog(lcmHome: string, reported: LiveLog, now = new Dat
     ? { ...base, status: "warn", message: `${errorText}\n     See: ${path}` }
     : { ...base, status: "pass", message: errorText };
 }
+
+/**
+ * Sessions `capture.rules` kept automatic compaction off in the last 24 h, per rule; a sweep
+ * counts every conversation it passed over. Undefined when no rule skipped anything.
+ */
+export function checkNoCompactRules(lcmHome: string, now = new Date()): CheckResult | undefined {
+  const path = join(createLcmPaths(lcmHome).logsDir, "daemon.log");
+  if (!existsSync(path)) return undefined;
+  const skips = new Map<string, number>();
+  for (const record of readDaemonLog(path, { since: new Date(now.getTime() - WINDOW_MS) })) {
+    if (record.event !== "compact.skipped" || record.reason !== "no-compact-rule") continue;
+    // A rule name the scrubber withheld still counts.
+    const rule = typeof record.rule === "string" ? record.rule : "(unnamed)";
+    skips.set(rule, (skips.get(rule) ?? 0) + (typeof record.sessions === "number" ? record.sessions : 1));
+  }
+  if (skips.size === 0) return undefined;
+  const counts = [...skips].map(([rule, count]) => `${rule}: ${count}`).join(", ");
+  return { name: "no-compact-rules", category: "Daemon", status: "pass", message: `automatic compaction skipped by capture.rules (24h) — ${counts}` };
+}

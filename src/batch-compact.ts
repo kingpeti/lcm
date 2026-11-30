@@ -31,6 +31,9 @@ export interface UncompactedConversation {
   sourceTokens: number;
   /** `conversations.updated_at`; lets a caller order candidates oldest-first. */
   updatedAt: string;
+  /** Sidecar attribution, which `capture.rules` match. */
+  subagentType: string | null;
+  subagentDesc: string | null;
 }
 
 /** Find conversations eligible for compaction, above the token threshold. */
@@ -127,6 +130,10 @@ export function findUncompacted(
           SELECT conversation_id, COUNT(*) as sum_count
           FROM summaries GROUP BY conversation_id
         ) s ON s.conversation_id = c.conversation_id` : "";
+  // Migrations add these columns; a read-only scan runs none and may open a database older than them.
+  const attributionColumns = readOnly
+    ? "NULL AS subagent_type, NULL AS subagent_desc"
+    : "c.subagent_type, c.subagent_desc";
 
   for (const { projDir, cwd } of findProjects(paths, cwdFilter)) {
     const dbPath = join(projDir, "db.sqlite");
@@ -143,6 +150,7 @@ export function findUncompacted(
           c.conversation_id,
           c.session_id,
           c.updated_at,
+          ${attributionColumns},
           COALESCE(${metricsAlias}.msg_count, 0) as messages,
           COALESCE(${metricsAlias}.raw_tokens, 0) as tokens,
           COALESCE(${sourceAlias}.msg_count, 0) as source_messages,
@@ -182,6 +190,8 @@ export function findUncompacted(
         conversation_id: number;
         session_id: string;
         updated_at: string;
+        subagent_type: string | null;
+        subagent_desc: string | null;
         messages: number;
         tokens: number;
         source_messages: number;
@@ -199,6 +209,8 @@ export function findUncompacted(
           sourceMessages: row.source_messages,
           sourceTokens: row.source_tokens,
           updatedAt: row.updated_at,
+          subagentType: row.subagent_type,
+          subagentDesc: row.subagent_desc,
         });
       }
     } catch { /* skip corrupt databases */ }

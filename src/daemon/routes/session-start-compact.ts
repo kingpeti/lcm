@@ -10,6 +10,7 @@ import { resolveLcmConfig } from "../../db/config.js";
 import type { SessionClient } from "../../session-client.js";
 import { isSessionClient } from "../../session-client.js";
 import { noopDaemonLog, type DaemonLog } from "../log.js";
+import { compileCaptureRules, noCompactRule } from "../../capture-exclusion.js";
 
 /**
  * SessionStart's catch-up sweep: a conversation of the same project that ended
@@ -23,6 +24,7 @@ import { noopDaemonLog, type DaemonLog } from "../log.js";
  */
 export function createSessionStartCompactHandler(config: DaemonConfig, daemonPort: number, paths: LcmPaths, log: DaemonLog = noopDaemonLog): RouteHandler {
   const scanner = createSessionStartCompactScanner();
+  const captureRules = compileCaptureRules(config.capture?.rules ?? []);
 
   return async (_req, res, body) => {
     let input: { session_id?: unknown; cwd?: string; client?: unknown };
@@ -71,12 +73,23 @@ export function createSessionStartCompactHandler(config: DaemonConfig, daemonPor
       { freshTailCount: resolveLcmConfig().freshTailCount },
     ).then((candidates) => {
       const inFlight = new Set(compactingSessionsFor(cwd));
+      // Taken out before the cap, so the sweep's share goes to conversations it may compact.
+      const skippedByRule = new Map<string, number>();
       const eligible = candidates
         .filter((c) => c.sessionId !== sessionId && !inFlight.has(c.sessionId))
+        .filter((candidate) => {
+          const rule = noCompactRule(captureRules, candidate);
+          if (rule) skippedByRule.set(rule, (skippedByRule.get(rule) ?? 0) + 1);
+          return !rule;
+        })
         .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt)) // oldest first: drain a backlog over several starts
         .slice(0, cap);
 
       log.write("info", "compact.sweep", { cwd, session_id: sessionId, candidates: candidates.length, eligible: eligible.length });
+      // One record per rule, not per conversation: a noCompact backlog is passed over by every sweep.
+      for (const [rule, sessions] of skippedByRule) {
+        log.write("info", "compact.skipped", { cwd, reason: "no-compact-rule", rule, by: "sweep", sessions });
+      }
       for (const conv of eligible) {
         fireCompactRequest(daemonPort, {
           session_id: conv.sessionId,

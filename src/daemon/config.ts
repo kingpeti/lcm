@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { normalizeNamedEndpoints, type EndpointConfig } from "./provider-config.js";
+import { compileCaptureRules, type CaptureRuleConfig } from "../capture-exclusion.js";
 
 export interface SecurityConfig {
   /** User-defined global regex patterns (plain strings, no /.../ delimiters). */
@@ -28,6 +29,10 @@ export type DaemonConfig = {
     /** Compact a live session in the background once its raw backlog reaches a leaf chunk, so PreCompact has little left to summarize. */
     liveLeafTrigger: boolean;
     promotionThresholds: { minDepth: number; compressionRatio: number; keywords: Record<string, string[]>; architecturePatterns: string[]; dedupBm25Threshold: number; dedupCandidateLimit: number; eventConfidence?: { decision?: number; plan?: number; errorFix?: number; batch?: number; pattern?: number }; reinforcementBoost?: number; maxConfidence?: number; insightsMaxAgeDays?: number };
+  };
+  capture: {
+    /** Subagent conversations, matched by sidecar attribution, that automatic compaction leaves alone. */
+    rules: CaptureRuleConfig[];
   };
   search: {
     /**
@@ -119,6 +124,7 @@ const DEFAULTS: DaemonConfig = {
       insightsMaxAgeDays: 90,
     },
   },
+  capture: { rules: [] },
   search: { unionHistoryAcrossGroup: false, pivotLanguage: "en" },
   restoration: {
     recentSummaries: 3,
@@ -191,6 +197,7 @@ export function loadDaemonConfig(configPath: string, overrides?: any, env?: Reco
   if (typeof merged.timeline.generationEnabled !== "boolean") throw new Error("timeline.generationEnabled must be a boolean");
   if (typeof merged.commits.enabled !== "boolean") throw new Error("commits.enabled must be a boolean");
   if (typeof merged.compaction.liveLeafTrigger !== "boolean") throw new Error("compaction.liveLeafTrigger must be a boolean");
+  compileCaptureRules(merged.capture.rules);
   if (!merged.daemon.socketPath) merged.daemon.socketPath = join(dirname(configPath), "daemon.sock");
   if (e.LCM_POOL_COMPLETION_MS !== undefined) merged.llm.poolCompletionMs = Number(e.LCM_POOL_COMPLETION_MS);
   const completionMs = merged.llm.poolCompletionMs;

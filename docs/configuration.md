@@ -315,7 +315,7 @@ jq -c 'select(.cwd == "/path/to/project")' ~/.lossless-claude/logs/daemon.log*
 ```
 
 - **Requests**: one `request` record per request, with its route, status and duration. `/session-end`, `/compact` and `/session-start-compact` are logged at `info`, so a `/session-end` with no `/compact` after it is visible. `/tool-event`, `/health` and `/summarize-jobs/*` are logged at `debug`. A 5xx is logged at `error`, and a 4xx at `warn`. At `debug`, each request also gets a `request.start` record (route, `cwd`, `session_id`) when its body has been read, so a request that never completes still leaves a trace.
-- **Outcomes**: `compact.done`, `compact.skipped` (`reason`: `already-compacting`, `disabled`, `no_work`, `auto-compact-disabled`), `compact.sweep`, `precompact.deferred` (PreCompact answered 202 because the estimated model calls exceed its reply budget; with `estimated_calls`, `raw_tokens` and `remaining_ms`), `promote.done` and `session_end.ingested`.
+- **Outcomes**: `compact.done`, `compact.skipped` (`reason`: `already-compacting`, `disabled`, `no_work`, `auto-compact-disabled`, or `no-compact-rule` with the `rule` name and `by`: `live-trigger`, `unforced` or `sweep`, a sweep's record counting its conversations in `sessions`; see [Subagent compaction rules](#subagent-compaction-rules)), `compact.sweep`, `precompact.deferred` (PreCompact answered 202 because the estimated model calls exceed its reply budget; with `estimated_calls`, `raw_tokens` and `remaining_ms`), `promote.done` and `session_end.ingested`.
 - **Summarizer calls**: `summarizer.call` (`info`), one per `claude-process` call during `/compact`, failed and timed-out calls included: `outcome` (`ok`, `error`, `timeout`), `wall_ms` from spawn to exit, and, when the CLI's result parsed, its `duration_ms`, `duration_api_ms`, `input_tokens`, `output_tokens` and `thinking_tokens`.
 - **Transcript scan**: `scan.missing_cwd` (`debug`) reports the `sessions` skipped because their working directory no longer exists, once per scan with skipped candidates. They are eligible again when the directory returns.
 - **Failures**: `ingest.failed`, `route.failed`, `compact.failed`, `promote.failed`, `daemon_request.failed` (a follow-up request the daemon could not send to itself), `ingest.subagent_failed`, `daemon.crash` (with its scrubbed stack), `summarizer.fallback` (`from_provider` produced no summary, so `to_provider` summarized instead; the same endpoint at both ends when it is asked again after stopping at the output cap), and `summarizer.endpoint_unavailable` at startup, once per named endpoint left out because `missing_env` is unset.
@@ -347,6 +347,7 @@ jq -c 'select(.cwd == "/path/to/project")' ~/.lossless-claude/logs/daemon.log*
   - It also reports "coverage incomplete" when no daemon is running and the log, at any age, does not end on `daemon.stop`.
   - A running daemon older than the log is reported with `Fix: lcm daemon restart`.
   - It reports `0 daemon errors` only when none of these happened.
+- **`no-compact-rules` in `lcm doctor`**: shown when `capture.rules` kept automatic compaction off a session in the last 24 hours, with a count per rule; a sweep counts every conversation it passed over.
   - A daemon killed with SIGKILL, or by a power loss, also counts as ending without `daemon.stop`. So "coverage incomplete" means continuity cannot be proven, not that records were lost.
   - A daemon that could not write a single record during its whole life leaves no trace at all, because every record goes to the same disk that was failing. An example is a disk that stays full from start to exit.
 
@@ -1169,6 +1170,35 @@ estimated remainder and one more call fit the reply budget, and summarizes the
 residual; otherwise it answers 202 at once and the run produces the summary. The cost is a summarizer call roughly every
 `LCM_LEAF_CHUNK_TOKENS` of conversation while the session runs, and a backlog count
 on each such ingest.
+
+### Subagent compaction rules
+
+`capture.rules` (default `[]`) names subagent conversations that automatic compaction
+leaves alone, by the attribution in their transcript's `.meta.json` sidecar:
+
+```json
+{ "capture": { "rules": [
+  { "name": "wf-all", "agentType": "workflow-subagent", "action": "noCompact" }
+] } }
+```
+
+- `name` (required, unique) is what the daemon log and `lcm doctor` report.
+- `agentType` and `description` are globs over the sidecar's fields of the same name; a
+  rule needs at least one, and every one it has must match. `*` matches anything but
+  `:`, so `plugin:*` stops at one namespace; `**` matches anything; every other
+  character is literal. A field the sidecar did not carry never matches, so a
+  conversation without a sidecar matches no rule.
+- `action` is `noCompact`: the live leaf trigger, the SessionStart sweep and any
+  unforced `/compact` pass the conversation over. Its raw history is still captured,
+  and a forced `/compact` (PreCompact, `lcm compact`) still summarizes it. The sweep
+  takes matched conversations out before `compaction.autoCompactSessionStartMax`
+  applies, so its share goes to conversations it may compact.
+
+The daemon refuses to start on a bad rule: an unknown key, a repeated name, an action
+other than `noCompact`, or a rule with neither glob. Every skip is logged as
+`compact.skipped` with `reason: "no-compact-rule"` (see [Daemon log](#daemon-log)). Raw
+backlog grows on matched conversations, so removing a rule later lets the next sweeps
+summarize it, `compaction.autoCompactSessionStartMax` at a time.
 
 ### Agent worker exclusion
 
