@@ -23,6 +23,10 @@ export interface CompactionResult {
   createdSummaryIds?: string[];
   /** Whether condensation was performed */
   condensed: boolean;
+  /** Leaf passes this run made. */
+  leafPasses: number;
+  /** Condensed passes this run made. */
+  condensedPasses: number;
   /** Escalation level used: "normal" | "aggressive" | "fallback" */
   level?: CompactionLevel;
 }
@@ -121,6 +125,9 @@ function highestLevel(a: CompactionLevel, b: CompactionLevel): CompactionLevel {
 type LeafChunkSelection = {
   items: ContextItemRecord[];
 };
+/** The raw messages a leaf chunk holds so far, and their tokens. */
+type LeafChunkFill = { messages: number; tokens: number };
+const EMPTY_LEAF_CHUNK: LeafChunkFill = { messages: 0, tokens: 0 };
 type CondensedChunkSelection = {
   items: ContextItemRecord[];
   summaryTokens: number;
@@ -135,6 +142,23 @@ type CondensedPhaseCandidate = {
 /** Estimate token count from character length (~4 chars per token). */
 function estimateTokens(content: string): number {
   return Math.ceil(content.length / 4);
+}
+
+/**
+ * Places the next raw message outside the fresh tail, oldest first: a message that would
+ * take a non-empty chunk past `threshold` starts the next chunk, and a chunk that reaches
+ * `threshold` is full. The leaf pass's chunk selection and the PreCompact estimate's chunk
+ * count both place messages through this, so the count is the chunks the leaf passes take.
+ */
+function placeInLeafChunk(
+  fill: LeafChunkFill,
+  messageTokens: number,
+  threshold: number,
+): { fill: LeafChunkFill; startsChunk: boolean; full: boolean } {
+  const startsChunk = fill.messages === 0 || fill.tokens + messageTokens > threshold;
+  const before = startsChunk ? EMPTY_LEAF_CHUNK : fill;
+  const tokens = before.tokens + messageTokens;
+  return { fill: { messages: before.messages + 1, tokens }, startsChunk, full: tokens >= threshold };
 }
 
 /** An exhausted chain containing a cut can still converge on smaller source chunks. */
@@ -251,7 +275,7 @@ export class CompactionEngine {
   }): Promise<CompactionResult> {
     const { conversationId, tokenBudget, summarize, force } = input;
     if (this.conversationStore.isWorkerExcluded(conversationId)) {
-      return { actionTaken: false, tokensBefore: 0, tokensAfter: 0, condensed: false };
+      return { actionTaken: false, tokensBefore: 0, tokensAfter: 0, condensed: false, leafPasses: 0, condensedPasses: 0 };
     }
 
     const tokensBefore = await this.summaryStore.getContextTokenCount(conversationId);
@@ -264,6 +288,8 @@ export class CompactionEngine {
         tokensBefore,
         tokensAfter: tokensBefore,
         condensed: false,
+        leafPasses: 0,
+        condensedPasses: 0,
       };
     }
 
@@ -274,11 +300,15 @@ export class CompactionEngine {
         tokensBefore,
         tokensAfter: tokensBefore,
         condensed: false,
+        leafPasses: 0,
+        condensedPasses: 0,
       };
     }
 
     let actionTaken = false;
     let condensed = false;
+    let leafPasses = 0;
+    let condensedPasses = 0;
     let createdSummaryId: string | undefined;
     const createdSummaryIds: string[] = [];
     let level: CompactionLevel | undefined;
@@ -336,6 +366,7 @@ export class CompactionEngine {
       });
 
       actionTaken = true;
+      leafPasses += 1;
       createdSummaryId = leafResult.summaryId;
       createdSummaryIds.push(leafResult.summaryId);
       level = leafResult.level;
@@ -377,6 +408,7 @@ export class CompactionEngine {
 
       actionTaken = true;
       condensed = true;
+      condensedPasses += 1;
       createdSummaryId = condenseResult.summaryId;
       createdSummaryIds.push(condenseResult.summaryId);
       level = condenseResult.level;
@@ -396,6 +428,8 @@ export class CompactionEngine {
       createdSummaryId,
       createdSummaryIds,
       condensed,
+      leafPasses,
+      condensedPasses,
       level,
     };
   }
@@ -406,19 +440,22 @@ export class CompactionEngine {
    * Evaluate whether the raw-message leaf trigger is active.
    *
    * Counts message tokens outside the protected fresh tail and compares against
-   * `leafChunkTokens`.
+   * `leafChunkTokens`. `leafChunks` is the leaf passes a forced compact() makes over
+   * that backlog when nothing is appended meanwhile and every pass shrinks the context.
    */
   async evaluateLeafTrigger(conversationId: number): Promise<{
     shouldCompact: boolean;
     rawTokensOutsideTail: number;
     threshold: number;
+    leafChunks: number;
   }> {
-    const rawTokensOutsideTail = await this.countRawTokensOutsideFreshTail(conversationId);
     const threshold = this.resolveLeafChunkTokens();
+    const { rawTokens: rawTokensOutsideTail, leafChunks } = await this.countRawTokensOutsideFreshTail(conversationId, threshold);
     return {
       shouldCompact: rawTokensOutsideTail >= threshold,
       rawTokensOutsideTail,
       threshold,
+      leafChunks,
     };
   }
 
@@ -497,11 +534,16 @@ export class CompactionEngine {
     return total;
   }
 
-  /** Sum raw message tokens outside the protected fresh tail. */
-  private async countRawTokensOutsideFreshTail(conversationId: number): Promise<number> {
+  /** Sum raw message tokens outside the protected fresh tail, and count the leaf chunks they form. */
+  private async countRawTokensOutsideFreshTail(
+    conversationId: number,
+    threshold: number,
+  ): Promise<{ rawTokens: number; leafChunks: number }> {
     const contextItems = await this.summaryStore.getContextItems(conversationId);
     const freshTailOrdinal = this.resolveFreshTailOrdinal(contextItems);
     let rawTokens = 0;
+    let leafChunks = 0;
+    let fill = EMPTY_LEAF_CHUNK;
 
     let processed = 0;
     for (const item of contextItems) {
@@ -510,12 +552,18 @@ export class CompactionEngine {
         break;
       }
       if (item.itemType !== "message" || item.messageId == null) {
+        // A summary ends the chunk, as it ends selectOldestLeafChunk's.
+        fill = EMPTY_LEAF_CHUNK;
         continue;
       }
-      rawTokens += await this.getMessageTokenCount(item.messageId);
+      const messageTokens = await this.getMessageTokenCount(item.messageId);
+      rawTokens += messageTokens;
+      const placed = placeInLeafChunk(fill, messageTokens, threshold);
+      if (placed.startsChunk) leafChunks += 1;
+      fill = placed.full ? EMPTY_LEAF_CHUNK : placed.fill;
     }
 
-    return rawTokens;
+    return { rawTokens, leafChunks };
   }
 
   /**
@@ -530,7 +578,7 @@ export class CompactionEngine {
     const threshold = this.resolveLeafChunkTokens();
 
     const chunk: ContextItemRecord[] = [];
-    let chunkTokens = 0;
+    let fill = EMPTY_LEAF_CHUNK;
     let started = false;
     let processed = 0;
     for (const item of contextItems) {
@@ -551,14 +599,14 @@ export class CompactionEngine {
       if (item.messageId == null) {
         continue;
       }
-      const messageTokens = await this.getMessageTokenCount(item.messageId);
-      if (chunk.length > 0 && chunkTokens + messageTokens > threshold) {
+      const placed = placeInLeafChunk(fill, await this.getMessageTokenCount(item.messageId), threshold);
+      if (placed.startsChunk && chunk.length > 0) {
         break;
       }
 
       chunk.push(item);
-      chunkTokens += messageTokens;
-      if (chunkTokens >= threshold) {
+      fill = placed.fill;
+      if (placed.full) {
         break;
       }
     }

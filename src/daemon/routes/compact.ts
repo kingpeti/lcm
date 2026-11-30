@@ -123,14 +123,29 @@ const REPLY_BUDGET_MARGIN_MS = 3_000;
 /** The longest delay a timer honours; Node runs a longer one after 1 ms, ending the budget's waits at once. */
 const MAX_REPLY_BUDGET_MS = 2_147_483_647;
 
-type SummaryEstimate = { calls: number; rawTokens: number };
+type SummaryEstimate = { calls: number; rawTokens: number; plannedLeafCalls: number };
 
 /** Leaf calls for the raw backlog outside the fresh tail, plus one condensed call. */
 async function estimateSummaryCalls(capture: SessionCapture, conversationId: number): Promise<SummaryEstimate> {
   const backlog = await new CompactionEngine(capture.conversationStore, capture.summaryStore, compactEngineConfig())
     .evaluateLeafTrigger(conversationId);
-  return { calls: Math.ceil(backlog.rawTokensOutsideTail / backlog.threshold) + 1, rawTokens: backlog.rawTokensOutsideTail };
+  return { calls: Math.ceil(backlog.rawTokensOutsideTail / backlog.threshold) + 1, rawTokens: backlog.rawTokensOutsideTail,
+    plannedLeafCalls: backlog.leafChunks };
 }
+
+/**
+ * The reply-budget estimate a request decided on, which `precompact.estimate` logs with
+ * what followed it. `decision`: answer 202 at once, wait out a run already in flight, or run.
+ */
+type BudgetEstimate = {
+  budget_ms: number;
+  remaining_ms: number;
+  raw_formula_calls: number;
+  planned_leaf_calls: number;
+  estimated_ms: number;
+  decision: "defer" | "wait" | "run";
+  in_flight: boolean;
+};
 
 type CaptureStage =
   | { status: "completed"; messages: number }
@@ -384,6 +399,10 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
     let deadlineAt: number | undefined;
     let deadlineReplied = false;
     let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+    // Logged once when the request ends, so the estimate and the run it predicted share a record.
+    let budgetEstimate: BudgetEstimate | undefined;
+    const budgetRun: { deferred: "over-budget" | "budget-expired" | null; outcome: string; leaf_calls: number; condensed_calls: number } =
+      { deferred: null, outcome: "none", leaf_calls: 0, condensed_calls: 0 };
     const reply = createCompactionReply(res, input.session_id, input.render_context === true);
     let cwdForObservation: string | undefined;
     let captureOutcomeForError: { status: "completed"; messages: number } | { status: "failed"; reason: string } | undefined;
@@ -536,6 +555,7 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
         log.write("warn", "precompact.mark_failed", { cwd, session_id, reason: "lease-timeout" });
       }
       if (reply(202, { summary: "", captureOutcome, summaryOutcome: { status: "deferred", reason: "budget-expired" } })) {
+        budgetRun.deferred = "budget-expired";
         log.write("info", "precompact.deferred", { cwd, session_id, reason: "budget-expired",
           budget_ms: replyBudgetMs, elapsed_ms: Date.now() - startedAt });
       }
@@ -547,8 +567,17 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
         Math.max(0, startedAt + budgetMs - REPLY_BUDGET_MARGIN_MS - Date.now()));
       budgetTimer.unref();
     };
+    const noteEstimate = (budgetMs: number, estimate: SummaryEstimate, remainingMs: number,
+      decision: BudgetEstimate["decision"], inFlight: boolean) => {
+      // The estimate that chose to wait covers the run waited for and the residual, as elapsed_ms does.
+      if (budgetEstimate?.decision === "wait") return;
+      budgetEstimate = { budget_ms: budgetMs, remaining_ms: remainingMs, raw_formula_calls: estimate.calls,
+        planned_leaf_calls: estimate.plannedLeafCalls, estimated_ms: estimate.calls * ESTIMATED_SUMMARY_CALL_MS,
+        decision, in_flight: inFlight };
+    };
 
     const skipBusy = async (captured?: CaptureStage) => {
+      budgetRun.outcome = "skipped";
       log.write("info", "compact.skipped", { cwd, session_id, reason: "project-busy" });
       const captureOutcome = captureRequired ? captured ?? (await captureOnly()).outcome : undefined;
       if (captureRequired) log.write("info", "precompact.summary", { cwd, session_id, status: "skipped", reason: "busy" });
@@ -583,7 +612,10 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
         earlyCapture = outcome;
         const waitMs = replyBudgetMs - (Date.now() - startedAt) - ESTIMATED_SUMMARY_CALL_MS;
         if (outcome.status === "completed" && estimate) {
-          if (estimate.calls * ESTIMATED_SUMMARY_CALL_MS > waitMs) {
+          const overBudget = estimate.calls * ESTIMATED_SUMMARY_CALL_MS > waitMs;
+          noteEstimate(replyBudgetMs, estimate, waitMs + ESTIMATED_SUMMARY_CALL_MS, overBudget ? "defer" : "wait", true);
+          if (overBudget) {
+            budgetRun.deferred = "over-budget";
             log.write("info", "precompact.deferred", { cwd, session_id, reason: "over-budget", estimated_calls: estimate.calls,
               raw_tokens: estimate.rawTokens, remaining_ms: waitMs + ESTIMATED_SUMMARY_CALL_MS, in_flight: true });
             log.write("info", "precompact.summary", { cwd, session_id, status: "deferred", reason: "over-budget" });
@@ -750,9 +782,12 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
           if (typeof replyBudgetMs === "number") {
             const estimate = await estimateSummaryCalls(capture, conversation.conversationId);
             const remainingMs = replyBudgetMs - (Date.now() - startedAt);
+            const overBudget = estimate.calls * ESTIMATED_SUMMARY_CALL_MS > remainingMs;
+            noteEstimate(replyBudgetMs, estimate, remainingMs, overBudget ? "defer" : "run", false);
             // A watchdog that fired during the queue, lease or Capture waits, or this estimate,
             // has answered and marked already: one request, one deferral and one mark.
-            if (!markedForRestore && estimate.calls * ESTIMATED_SUMMARY_CALL_MS > remainingMs) {
+            if (!markedForRestore && overBudget) {
+              budgetRun.deferred = "over-budget";
               log.write("info", "precompact.deferred", { cwd, session_id, reason: "over-budget", estimated_calls: estimate.calls,
                 raw_tokens: estimate.rawTokens, remaining_ms: remainingMs });
               // The restore that follows this PreCompact runs long before the summary ends.
@@ -924,6 +959,8 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
             force,
             previousSummaryContent: validatedPreviousSummary,
           });
+          budgetRun.leaf_calls = compactResult.leafPasses;
+          budgetRun.condensed_calls = compactResult.condensedPasses;
 
           // Gather stats for the compaction message (always, regardless of actionTaken)
           const allSummaries = await summaryStore.getSummariesByConversation(conversation.conversationId);
@@ -1015,6 +1052,7 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
         });
       }); // end enqueue
 
+      budgetRun.outcome = result.replayOutcome;
       if (!force) incrementalFailedAt.delete(key);
       if (deadlineReplied) return;
       if (result.replayOutcome === "compacted" && "tokensBefore" in result) {
@@ -1040,6 +1078,7 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
       reply(200, result);
     } catch (err) {
       if (err instanceof CompactionDeadlineError) return;
+      budgetRun.outcome = "failed";
       log.write("error", "compact.failed", { cwd, session_id, err });
       if (!force) incrementalFailedAt.set(key, Date.now());
       if (deadlineReplied) return;
@@ -1087,6 +1126,8 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
     } finally {
       if (deadlineTimer) clearTimeout(deadlineTimer);
       if (budgetTimer) clearTimeout(budgetTimer);
+      if (budgetEstimate) log.write("info", "precompact.estimate", { cwd: cwdForObservation, session_id: input.session_id,
+        ...budgetEstimate, ...budgetRun, elapsed_ms: Date.now() - startedAt });
     }
   };
 }
