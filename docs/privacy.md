@@ -113,6 +113,8 @@ rm -rf ~/.lossless-claude
 
 SQLite database files are stored in `~/.lossless-claude/projects/`. You can delete individual project directories manually to remove their history.
 
+Copies made by `lcm backup` are not removed by `lcm sensitive purge`. Purge lists the backups under `~/.lossless-claude/backups`; delete them, and any you wrote elsewhere with `--out`, to remove the data for good.
+
 ## Verifying your setup
 
 ```bash

@@ -174,4 +174,15 @@ describe("lcm sensitive", () => {
     expect(r.exitCode).toBe(0);
     expect(existsSync(pDir)).toBe(false);
   });
+
+  it("purge --yes: names the lcm backup directories that may still hold the data", async () => {
+    const purged = await handleSensitive(["purge", "--yes"], cwd, configPath);
+    expect(purged.stdout).toBe(`Purged project data: ${pDir}\n`);
+
+    const backup = join(tempBase, "backups", "2026-11-30T10-11-12-345Z");
+    mkdirSync(backup, { recursive: true });
+    const again = await handleSensitive(["purge", "--yes"], cwd, configPath);
+    expect(again.stdout).toContain("No project data to purge.\n");
+    expect(again.stdout).toContain(`  ${backup}\n`);
+  });
 });

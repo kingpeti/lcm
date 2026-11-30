@@ -1090,17 +1090,59 @@ unknown. Warnings remain off; nothing is injected or denied. See
 
 ### Backup
 
-The database is a single file per project. Back it up with:
+`lcm backup` copies lcm's databases while the daemon keeps running. Copying
+`db.sqlite` with `cp` is not safe: recent writes live in `db.sqlite-wal`, and a
+copy taken mid-write can be torn.
 
 ```bash
-cp ~/.lossless-claude/projects/<hash>/db.sqlite ~/.lossless-claude/projects/<hash>/db.sqlite.backup
+lcm backup                       # the current project's store and events database
+lcm backup --project <dir>       # another project's
+lcm backup --all                 # every project store, events database and group-index.sqlite
+lcm backup --all --out <dir>     # into <dir> instead of <lcm-home>/backups/<timestamp>
+lcm backup --all --json          # the result as JSON, for scripts
 ```
 
-Or use SQLite's online backup:
+Each database is copied with `VACUUM INTO` through a read-only connection: the
+copy holds every committed transaction, the write-ahead log's included, and no
+uncommitted one. Each database is its own snapshot, so `--all` does not capture one
+point in time across projects. While a large database is copied, the daemon keeps
+writing, but its write-ahead log cannot be checkpointed past the copy's start and
+grows until the copy finishes.
+
+The output directory mirrors the lcm home (`projects/<hash>/db.sqlite`,
+`events/<hash>.db`, `group-index.sqlite`) and must not exist yet; a backup never
+writes into an existing directory. Before writing, it checks that the output
+location can hold every database plus its write-ahead log, and that SQLite's
+temporary directory can hold the largest one. On Windows it also refuses an
+output directory that would put a copy's path over 251 characters: SQLite opens
+files without long-path support, so `MAX_PATH` applies to the copy and its
+`-journal` file even when long paths are enabled. Each copy is checked with
+`PRAGMA integrity_check` and its tables are counted. `manifest.json` is written
+last, only when every database succeeded, and records each copy's path, source
+path, sizes, row counts per table and timings.
+
+Exit codes: `0` the backup is complete; `1` refused before writing (the directory
+exists, not enough free space, a copy's path too long on Windows, no database to
+copy, or `--all` combined with `--project`); `2` at least one database failed, the others were still copied, and
+no manifest was written.
+
+The default location is on the same disk as the databases: it is a rollback copy,
+not disaster recovery. Pass `--out` on another disk for that. There is no retention:
+delete old backups by hand. `lcm sensitive purge` does not touch backups and lists
+the ones under `<lcm-home>/backups` that may still hold purged data.
+
+There is no restore command. To restore a database, hold the daemon offline,
+replace the file and remove its write-ahead log and shared-memory files, which
+belong to the replaced database:
 
 ```bash
-sqlite3 ~/.lossless-claude/projects/<hash>/db.sqlite ".backup /tmp/lcm-backup.sqlite"
+lcm daemon stop --hold
+cp <backup>/projects/<hash>/db.sqlite ~/.lossless-claude/projects/<hash>/db.sqlite
+rm -f ~/.lossless-claude/projects/<hash>/db.sqlite-wal ~/.lossless-claude/projects/<hash>/db.sqlite-shm
+lcm daemon start
 ```
+
+Restoring a database discards everything written to it after its backup.
 
 ## Per-agent configuration
 
