@@ -154,7 +154,7 @@ function checkVersionParity(root, pkg) {
       `Version mismatch: package.json=${pkgVersion}, .claude-plugin/plugin.json=${pluginVersion}, ` +
       `.claude-plugin/marketplace.json plugins[0].version=${marketplaceVersion}. ` +
       `plugin.json and marketplace.json must agree and name ${pkgVersion} or ${pluginOnlyPrefix}<n>. ` +
-      `Run "node scripts/sync-versions.mjs" to bring plugin.json and marketplace.json in line with package.json.`,
+      `Run "node scripts/sync-versions.mjs" to write package.json's version into both, keeping plugin.json's -kp.<n> suffix.`,
     );
   }
 
