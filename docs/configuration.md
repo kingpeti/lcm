@@ -447,6 +447,27 @@ own gets its pack ensured when the project's language is detected — generated 
 already satisfied for English's built-in pack. See [search.md](./search.md) for how the pair is
 prepared and where the two language names are surfaced.
 
+### Search history across checkouts
+`search.unionHistoryAcrossGroup` (default `false`) widens the episodic layer of `lcm_search` from
+the project to every checkout of the same repository: each project that shares a git remote and sits
+at the same path relative to the repository root, such as a worktree or a second clone.
+
+```json
+{ "search": { "unionHistoryAcrossGroup": true } }
+```
+
+Each checkout is searched in its own database and the lists are fused by rank position, not by
+score, since bm25 from two databases is not comparable; every hit names the project it came from. A
+checkout with no database, or whose directory is gone, is skipped. A checkout of another repository
+is never read. Promoted memories are unioned across checkouts whether or not this is set, and
+prompt-time recall reads only the project's own history either way.
+
+The daemon reads the setting when it starts, so restart it after a change. The first union search
+after a start migrates every sibling database it opens, which can run a backfill on a checkout that
+has not been used for a while. A value other than `true` or `false` stops the configuration from
+loading. Measure what the union costs before turning it on: `lcm bench run --union` scores the
+same question set against the union of checkouts.
+
 ### Session commit references
 
 `commits.enabled` defaults to `true`. The explicit

@@ -43,6 +43,22 @@ describe("loadDaemonConfig", () => {
     expect(c.summarizer.language).toBe("pt-BR");
   });
 
+  it("keeps the episodic union across checkouts off unless config.json sets a boolean", () => {
+    const dir = mkdtempSync(join(tmpdir(), "lcm-config-union-"));
+    try {
+      const configPath = join(dir, "config.json");
+      expect(loadDaemonConfig(configPath, {}, {}).search.unionHistoryAcrossGroup).toBe(false);
+      writeFileSync(configPath, JSON.stringify({ search: { unionHistoryAcrossGroup: true } }));
+      expect(loadDaemonConfig(configPath, {}, {}).search.unionHistoryAcrossGroup).toBe(true);
+      for (const value of ["true", 1, null]) {
+        writeFileSync(configPath, JSON.stringify({ search: { unionHistoryAcrossGroup: value } }));
+        expect(() => loadDaemonConfig(configPath, {}, {})).toThrow("search.unionHistoryAcrossGroup must be a boolean");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("interpolates ${ANTHROPIC_API_KEY} from env", () => {
     const c = loadDaemonConfig("/nonexistent", { llm: { apiKey: "${ANTHROPIC_API_KEY}" } }, { ANTHROPIC_API_KEY: "sk-test" });
     expect(c.llm.apiKey).toBe("sk-test");
