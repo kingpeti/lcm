@@ -169,6 +169,38 @@ describe("checkManifest — rule (b): version parity", () => {
     const findings = checkManifest(root);
     expect(findings).toEqual([]);
   });
+
+  describe("a plugin-only release <version>-kp.<n>", () => {
+    function writeRelease(root: string, pluginVersion: string, marketplaceVersion: string, ref: string) {
+      writePackageJson(root, { dependencies: { openai: "^6.0.0" } });
+      writeDistFile(root, "index.js", `import OpenAI from "openai";\n`);
+      writeFileSync(join(root, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "lcm", version: pluginVersion }) + "\n");
+      writeFileSync(
+        join(root, ".claude-plugin", "marketplace.json"),
+        JSON.stringify({ name: "kingpeti-lcm", plugins: [{ name: "lcm", version: marketplaceVersion, source: { source: "github", repo: "kingpeti/lcm", ref } }] }) + "\n",
+      );
+    }
+
+    it("passes when both plugin manifests name it and the ref is its own tag", () => {
+      const root = makeFixture();
+      writeRelease(root, "1.0.0-kp.6", "1.0.0-kp.6", "v1.0.0-kp.6");
+      expect(checkManifest(root)).toEqual([]);
+    });
+
+    it("fails when the ref still names the package version's tag", () => {
+      const root = makeFixture();
+      writeRelease(root, "1.0.0-kp.6", "1.0.0-kp.6", "v1.0.0");
+      expect(checkManifest(root).some((f) => f.includes("ref mismatch") && f.includes("expected v1.0.0-kp.6"))).toBe(true);
+    });
+
+    it("fails when the marketplace disagrees, the suffix is another prerelease, or it is of another version", () => {
+      for (const [pluginVersion, marketplaceVersion] of [["1.0.0-kp.6", "1.0.0-kp.5"], ["1.0.0-rc.1", "1.0.0-rc.1"], ["1.0.1-kp.6", "1.0.1-kp.6"], ["1.0.0-kp.", "1.0.0-kp."]]) {
+        const root = makeFixture();
+        writeRelease(root, pluginVersion, marketplaceVersion, `v${pluginVersion}`);
+        expect(checkManifest(root).some((f) => f.includes("Version mismatch")), `${pluginVersion} / ${marketplaceVersion}`).toBe(true);
+      }
+    });
+  });
 });
 
 describe("syncVersions", () => {
