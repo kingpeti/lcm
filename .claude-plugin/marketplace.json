@@ -11,10 +11,10 @@
       "source": {
         "source": "github",
         "repo": "kingpeti/lcm",
-        "ref": "v0.16.0-kp.6"
+        "ref": "v0.16.0-kp.7"
       },
       "description": "Lossless context management — DAG-based summarization that preserves every message",
-      "version": "0.16.0-kp.6",
+      "version": "0.16.0-kp.7",
       "strict": true
     }
   ]
