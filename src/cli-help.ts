@@ -119,6 +119,22 @@ const HELP: Record<string, CommandHelp> = {
     notes: "Exits with code 1 if any check fails. Cleanup and attribution repair are separate, mutually exclusive modes and default to a dry run. Cleanup apply moves stores and event sidecars to <lcm-home>/trash/projects/<batch> and removes their group-index references; it never deletes their data. Attribution repair scans raw Claude/Codex transcripts across projects, matching normalized text/content arguments of calls whose name ends in lcm_store. Only one matching session permits a session_id update; ambiguous and unmatched memories stay unchanged. Apply retains each changed store's full database at the printed db.sqlite.bak-manual-attribution-* path. To revert, keep the daemon held offline, replace db.sqlite with its backup and remove db.sqlite-wal/db.sqlite-shm; this restores the entire database. Run lcm daemon start afterwards. Store lists and orphan ids show at most 20 entries followed by the remaining count; --verbose shows the full lists. Invalid project records are counted; cleanup preview lists them individually. Orphan summaries are reported without repair.",
   },
 
+  backup: {
+    summary: "Copy lcm databases into a new directory with VACUUM INTO, safe while the daemon runs.",
+    usage: "lcm backup [--all | --project <cwd>] [--out <dir>] [--json]",
+    options: [
+      ["--all", "Every project store, events database and the group index"],
+      ["--project <cwd>", "That directory's project store and events database (default: the current directory)"],
+      ["--out <dir>", "A directory that must not exist yet (default: <lcm-home>/backups/<timestamp>)"],
+      ["--json", "Output the result as JSON"],
+    ],
+    examples: [
+      ["lcm backup", "Back up the current project"],
+      ["lcm backup --all --out /mnt/external/lcm-backup", "Back up everything to another disk"],
+    ],
+    notes: "Each database is its own consistent snapshot; --all does not capture one point in time across databases. The copy mirrors the lcm home's layout, is integrity-checked, and manifest.json (sizes, source paths, row counts) is written last, only when every database succeeded. Exit 0: complete; 1: refused before writing (directory exists, not enough free space, a copy's path over 251 characters on Windows, nothing to back up, or --all with --project); 2: some databases failed and no manifest was written. A backup on the same disk is a rollback copy, not disaster recovery. There is no restore command or retention: restore by hand with the daemon held offline (see docs/configuration.md).",
+  },
+
   search: {
     summary: "Search memory across episodic and promoted layers for the current project.",
     usage: "lcm search <query> [--limit N] [--layer episodic|promoted] [--tag <tag>] [--include-stale]",
@@ -488,6 +504,7 @@ const GROUPS = [
       { name: "daemon start|stop|restart", summary: "Manage the context daemon" },
       { name: "status [--json]", summary: "Daemon status and project memory stats" },
       { name: "doctor", summary: "Diagnostics: daemon, hooks, MCP, summarizer" },
+      { name: "backup [--all] [--json]", summary: "Snapshot lcm databases into a new directory" },
       { name: "eval summarizer", summary: "Compare summarizers in a local JSON and HTML report" },
       { name: "mcp", summary: "Start the MCP server (stdio transport)" },
     ],
