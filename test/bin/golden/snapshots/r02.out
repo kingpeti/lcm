@@ -8,11 +8,12 @@
     uninstall [--dry-run]  Remove hooks and MCP registration
 
   Runtime
-    daemon start|stop|restart  Manage the context daemon
-    status [--json]            Daemon status and project memory stats
-    doctor                     Diagnostics: daemon, hooks, MCP, summarizer
-    eval summarizer            Compare summarizers in a local JSON and HTML report
-    mcp                        Start the MCP server (stdio transport)
+    daemon start|stop|restart         Manage the context daemon
+    status [--json]                   Daemon status and project memory stats
+    doctor                            Diagnostics: daemon, hooks, MCP, summarizer
+    verify [--all] [--full] [--json]  Read-only store integrity checks
+    eval summarizer                   Compare summarizers in a local JSON and HTML report
+    mcp                               Start the MCP server (stdio transport)
 
   Memory
     search <query> [--limit N]                                                                                                                         Search episodic and promoted memory
