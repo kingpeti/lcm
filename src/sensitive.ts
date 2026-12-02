@@ -7,6 +7,7 @@ import { GITLEAKS_PATTERNS } from "./generated-patterns.js";
 import { projectDir } from "./daemon/project.js";
 import { loadDaemonConfig } from "./daemon/config.js";
 import { createLcmPaths, type LcmPaths } from "./lcm-paths.js";
+import { sensitiveScan } from "./sensitive-scan.js";
 
 export async function handleSensitive(
   argv: string[],
@@ -37,11 +38,14 @@ export async function handleSensitive(
     case "purge": {
       return sensitivePurge(argv.slice(1), cwd, paths);
     }
+    case "scan": {
+      return sensitiveScan(argv.slice(1), cwd, resolvedConfigPath, paths);
+    }
     default: {
       return {
         exitCode: 1,
         stdout:
-          "Usage: lcm sensitive <list|add|remove|test|purge> [options]\n",
+          "Usage: lcm sensitive <list|add|remove|test|purge|scan> [options]\n",
       };
     }
   }
