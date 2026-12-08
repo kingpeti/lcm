@@ -96,6 +96,31 @@ lcm sensitive list
 
 Patterns are JavaScript-compatible regular expressions. Use specific patterns (e.g., `MY_SECRET_[A-Z0-9]+`) rather than broad ones (e.g., `MY_.*`) to avoid over-redaction.
 
+### Checking stored rows against current patterns
+
+A pattern applies to text captured after it is added; rows already stored keep what they had. `lcm sensitive scan` re-scrubs stored text with the patterns active now and reports which rows would change:
+
+```bash
+lcm sensitive scan               # the current project
+lcm sensitive scan --all --json  # every project, with row ids
+```
+
+It reads `messages.content`, `message_parts.text_content` and `tool_input`, `transcript_tool_calls.input`, `summaries.content`, the content of memories not archived, and `session_instructions.content`. The report marks each column by how it is written:
+
+- **Scrubbed on write**: `messages.content`, `message_parts.tool_input` and `transcript_tool_calls.input`. Capture scrubs them before storing, so a stored row should already be what a write under the current patterns would store.
+- **Stored unscrubbed**: the other columns. A summary holds the summarizer's own wording (its input was scrubbed). A memory promoted from a summary or a passive event keeps that text; only `lcm_store` scrubs what it writes. Session instructions hold your CLAUDE.md files as read, and part text holds generated compaction notes.
+
+Each row then falls into one of two classes:
+
+- **Drift**: scrubbing the stored text changes it. In a column scrubbed on write, either the row was stored under other patterns (one added or widened since), or a pattern does not settle in one pass on what capture stored; the scan cannot tell these apart. Conversations whose capture checkpoint was validated under other patterns are listed, but revalidating a checkpoint does not rewrite older rows, so a matching checkpoint does not prove a row was stored under the current patterns. In a column stored unscrubbed, drift is simply what a scrub would change. Broad rules match ordinary text there, such as a full 40-character commit hash or "Bearer" followed by a word, so check what a drifted row holds before treating it as a leak.
+- **Residual**: scrubbing that result changes it again, so the patterns do not settle on their own output. One known case in the built-in patterns: the PEM header pattern does not cross a newline, so another pattern whose match swallows the newline between a header and its `KEY-----` trailer leaves a header that only the next pass redacts.
+
+Counts are reported per column and per rule, with a row counted once per rule. Gitleaks rules are named by id. Native patterns are named by their 1-based position among the `[native]` lines of `lcm sensitive list`, and global and project patterns by their position in their own section, since a user pattern can hold a literal secret. The text report gives counts; with `--json` it also lists row ids. Neither prints stored text.
+
+The scan opens each database read-only and never migrates it: a column an older database lacks is reported as absent. It reads in pages of 500 rows, so a store the daemon is writing to is not read at one point in time. Without `--all` it scans the store of the current directory's project, and a directory with no store scans nothing. Exit codes: `0` no residual rows (drift alone is not a failure), `1` residual rows found, `2` bad arguments, an invalid config, or a store that could not be scanned.
+
+The scan never writes a database, though SQLite may create a store's `-wal` and `-shm` files when it opens one. Rewriting drifted rows in place is a separate, later change; until then `lcm sensitive purge` is the only way to remove them.
+
 ## Data retention
 
 Messages and summaries persist until you explicitly remove them:

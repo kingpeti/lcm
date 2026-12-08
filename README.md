@@ -252,6 +252,7 @@ lcm sensitive add <pat>    # add a redaction pattern (project-scoped)
 lcm sensitive add --global # add a global redaction pattern
 lcm sensitive list         # list all active patterns
 lcm sensitive test <str>   # test what gets redacted
+lcm sensitive scan         # count stored rows current patterns would change (read-only)
 lcm sensitive purge --yes  # remove all stored data for the current project
 
 # Daemon

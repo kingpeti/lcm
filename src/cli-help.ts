@@ -380,13 +380,14 @@ const HELP: Record<string, CommandHelp> = {
 
   sensitive: {
     summary: "Manage sensitive patterns for automatic redaction before memory storage.",
-    usage: "lcm sensitive <list|add|remove|test|purge> [options]",
+    usage: "lcm sensitive <list|add|remove|test|purge|scan> [options]",
     options: [
       ["list", "List active redaction patterns (built-in and custom)"],
       [`add "<pattern>" [--global]`, "Add a regex pattern (project-local by default; --global applies to all projects)"],
       [`remove "<pattern>"`, "Remove a custom redaction pattern"],
       [`test "<text>"`, "Test text against active patterns, showing what would be redacted"],
       ["purge [--all] [--yes]", "IRREVERSIBLY delete the project data directory, including stored memory and custom patterns (--all: all projects; --yes: skip confirm)"],
+      ["scan [--all] [--json]", "Read-only: count stored rows the active patterns would still change, per column and rule (--all: all projects; --json: machine-readable report with row ids)"],
     ],
     examples: [
       ["lcm sensitive list", "Show all active patterns"],
@@ -396,8 +397,9 @@ const HELP: Record<string, CommandHelp> = {
       ['lcm sensitive test "my key is sk-abc123"', "See what gets redacted"],
       ["lcm sensitive purge --yes", "IRREVERSIBLY delete all stored memory and patterns for current project"],
       ["lcm sensitive purge --all --yes", "IRREVERSIBLY delete all stored memory and patterns for ALL projects"],
+      ["lcm sensitive scan --all --json", "Find rows stored before a pattern existed, in every project, without printing their text"],
     ],
-    notes: "Built-in patterns cover common secrets (API keys, tokens, passwords). Project patterns are stored in ~/.lossless-claude/projects/<id>/sensitive-patterns.txt; global patterns are stored in config.json. The 'purge' subcommand deletes the entire project data directory (including stored memory) and cannot be undone.",
+    notes: "Built-in patterns cover common secrets (API keys, tokens, passwords). Project patterns are stored in ~/.lossless-claude/projects/<id>/sensitive-patterns.txt; global patterns are stored in config.json. The 'purge' subcommand deletes the entire project data directory (including stored memory) and cannot be undone. 'scan' never writes a database: drift rows are ones the active patterns would change (in a column scrubbed on write, the row was stored under other patterns or a pattern does not settle in one pass); residual rows would change again on a second pass. Exit codes: 0 no residual rows, 1 residual rows found, 2 bad arguments, an invalid config, or a store that could not be scanned.",
   },
 
   export: {
@@ -574,6 +576,7 @@ const GROUPS = [
       { name: "sensitive remove <pattern>", summary: "Remove a redaction pattern" },
       { name: "sensitive test <text>", summary: "Test text against active patterns" },
       { name: "sensitive purge [--all] [--yes]", summary: "Purge all project data (stored memory and patterns)" },
+      { name: "sensitive scan [--all] [--json]", summary: "Count stored rows the active patterns would still change (read-only)" },
     ],
   },
   {
