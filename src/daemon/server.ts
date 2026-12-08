@@ -79,6 +79,12 @@ const MAX_BODY_BYTES = 10 * 1024 * 1024; // 10 MB
 // Routes whose request line is noise at info: per tool call, per poll, per health probe.
 const DEBUG_ROUTES = new Set(["POST /tool-event", "GET /health", "GET /summarize-jobs/next"]);
 
+// Routes whose hooks wait for the answer: a client gone before the answer is a hook that gave up
+// at its own timeout. One that gives up but keeps the connection open (the function-hooks module)
+// finishes normally and is not seen here. Other hooks drop their socket by design, so a trace for
+// them would be noise.
+const ABORT_LOGGED_ROUTES = new Set(["POST /ingest", "POST /prompt-search", "POST /restore"]);
+
 function requestLevel(key: string, status: number): LogLevel {
   if (status >= 500) return "error";
   if (status >= 400) return "warn";
@@ -275,7 +281,15 @@ export async function createDaemon(config: DaemonConfig, options?: DaemonOptions
     let identity: { cwd?: string; session_id?: string } = {};
     const current: InFlightRequest = { route: key, started };
     inFlight.add(current);
-    res.on("close", () => { current.ended = Date.now(); });
+    res.on("close", () => {
+      current.ended = Date.now();
+      // A client gone before the answer leaves no `request` record. OMP posts ingests fire-and-forget
+      // too, so this is `info`, not a fault. A status-free event of its own keeps deploy checks that
+      // read `request` with status 200 as a landed ingest from counting it.
+      if (ABORT_LOGGED_ROUTES.has(key) && !res.writableFinished) {
+        log.write("info", "request.aborted", { route: key, ms: Date.now() - started, ...identity });
+      }
+    });
     // Registered before the 404 and 401 answers: a stale token on a fire-and-forget request fails only here.
     res.on("finish", () => log.write(requestLevel(key, res.statusCode), "request",
       { route: key, status: res.statusCode, ms: Date.now() - started, ...identity }));
@@ -442,6 +456,24 @@ async function transcriptFingerprint(transcriptPath: string, sessionDir: string)
   return JSON.stringify({ parent, subagents });
 }
 
+/**
+ * True when `current` differs from `recorded` only in the parent transcript's mtime. tokenade
+ * folds a stored tool output by rewriting its line at the same byte length and renaming the file
+ * over the original: a rewrite that keeps the size appends no row, so there is nothing to
+ * capture. Whatever it changed in stored rows is compared by the next read that finds growth.
+ */
+function onlyParentRewritten(current: string, recorded: string | undefined): boolean {
+  if (recorded === undefined) return false;
+  try {
+    const now = JSON.parse(current) as { parent: FileFingerprint; subagents: FileFingerprint[] };
+    const before = JSON.parse(recorded) as Partial<typeof now>;
+    return before.parent?.name === now.parent.name && before.parent.size === now.parent.size &&
+      JSON.stringify(before.subagents) === JSON.stringify(now.subagents);
+  } catch {
+    return false;
+  }
+}
+
 /** The fingerprint recorded after each transcript path's last successful ingest. */
 const transcriptFingerprints = new Map<string, string>();
 /** Failed Claude 400 responses need no second parse until the transcript tree changes. */
@@ -536,7 +568,8 @@ function readCachedScanProjectMeta(projectPath: string): ProjectMeta | null {
  * are counted in one debug entry per pass and retried when the cwd returns.
  *
  * Each session's transcript is skipped when its fingerprint (see
- * `transcriptFingerprint`) matches the one recorded for it, computed before the
+ * `transcriptFingerprint`) matches the one recorded for it, or differs only in the parent
+ * transcript's mtime (`onlyParentRewritten`); a fingerprint is computed before the
  * ingest and recorded only once the ingest resolves without `incomplete`. An unchanged
  * subagent `TranscriptSourceError` is skipped on the next pass, allowing that parent
  * fingerprint to settle; other subagent failures and failed tool-call model backfills
@@ -615,8 +648,9 @@ export async function scanForTranscripts(config: DaemonConfig, paths: LcmPaths, 
         seenProjectPaths.add(transcriptPath);
 
         const fingerprint = await transcriptFingerprint(transcriptPath, join(sessionsDir, sessionId));
-        if (fingerprint !== undefined &&
-            (transcriptFingerprints.get(transcriptPath) === fingerprint || failed400Fingerprints.get(transcriptPath) === fingerprint)) continue;
+        const recorded = transcriptFingerprints.get(transcriptPath);
+        if (fingerprint !== undefined && (recorded === fingerprint || failed400Fingerprints.get(transcriptPath) === fingerprint ||
+            onlyParentRewritten(fingerprint, recorded))) continue;
         failed400Fingerprints.delete(transcriptPath);
 
         try {
