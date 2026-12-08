@@ -191,6 +191,7 @@ export function loadDaemonConfig(configPath: string, overrides?: any, env?: Reco
   if (typeof merged.timeline.generationEnabled !== "boolean") throw new Error("timeline.generationEnabled must be a boolean");
   if (typeof merged.commits.enabled !== "boolean") throw new Error("commits.enabled must be a boolean");
   if (typeof merged.compaction.liveLeafTrigger !== "boolean") throw new Error("compaction.liveLeafTrigger must be a boolean");
+  if (typeof merged.search.unionHistoryAcrossGroup !== "boolean") throw new Error("search.unionHistoryAcrossGroup must be a boolean");
   if (!merged.daemon.socketPath) merged.daemon.socketPath = join(dirname(configPath), "daemon.sock");
   if (e.LCM_POOL_COMPLETION_MS !== undefined) merged.llm.poolCompletionMs = Number(e.LCM_POOL_COMPLETION_MS);
   const completionMs = merged.llm.poolCompletionMs;
