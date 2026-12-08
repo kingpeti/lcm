@@ -321,6 +321,42 @@ enlarging the candidate pool came out negative while pushing p95 past the latenc
 
 Require a non-negative direction on every corpus, not just a better pooled number.
 
+### Comparing two runs question by question
+
+A pooled hit rate says how many questions hit, not which ones moved: two runs can tie while one
+change gained ten questions and lost ten others. `run` saves a run when given a file, and
+`scripts/bench-compare.mts` pairs two saved runs on each corpus's question ids:
+
+```bash
+export LCM_HOME=/path/to/scratch-copy            # never the live lcm home
+npx tsx scripts/bench-corpora.mts run base-1.json
+npx tsx scripts/bench-corpora.mts run base-2.json
+npx tsx scripts/bench-compare.mts base-1.json base-2.json     # null check: expect 0 gained, 0 lost
+# apply the change, then on the same copy:
+npx tsx scripts/bench-corpora.mts run change.json
+npx tsx scripts/bench-compare.mts base-1.json change.json     # --json for a script
+```
+
+Rehearse on a copy. `lcm bench run` opens every project database read-write and runs the
+migrations on it, so a run against the live home can backfill the daemon's own stores. Copy the
+lcm home's `projects/` directory and `bench-corpora.json` while nothing writes to them, and point
+`LCM_HOME` at the copy. Build the question sets once, before the baseline: a rebuild reuses ids for
+new questions. `run` refuses a file that already exists, so a baseline is never overwritten.
+
+For each corpus and pooled, the comparison prints the questions gained and lost (and their ids),
+ties, the exact two-sided sign-test p over the questions that moved, the change in empty-result
+rate and in p95 latency, and a direction: `better`, `worse` or `even`. The p value is the chance
+that a change with no effect would split the moved questions at least this unevenly; it is not the
+chance the change helps, and ties do not count toward it. Any corpus that got worse is named
+even when the pooled direction is better.
+
+It exits 1 and compares nothing when the two runs do not pair: a corpus scored in only one of
+them, a session count that differs or could not be read (the corpus changed between runs), or a
+question id missing, listed twice or asking a different question on one side. A failed null check
+means the bench itself is not reproducible on that copy, and no delta from it is evidence. Saved
+runs hold the questions and the sessions they matched; keep them, and any manually labelled set,
+local like the question sets themselves.
+
 ### Manually reviewed queries
 
 Real user wording and short lookups are first-class benchmark inputs. In a version-1 benchmark

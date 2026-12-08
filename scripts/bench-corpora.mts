@@ -14,20 +14,22 @@
  *
  *   npx tsx scripts/bench-corpora.mts build     # (re)generate the question sets
  *   npx tsx scripts/bench-corpora.mts run       # score every corpus, print the pool
+ *   npx tsx scripts/bench-corpora.mts run FILE  # ...and save the run for bench-compare.mts
  *
  * Corpora come from `LCM_BENCH_CORPORA` (`:` separated, `;` on Windows), or
  * from every ingested project whose database is large enough to hold one, less
  * the projects the corpus config excludes.
  */
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { basename, delimiter, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { buildBench, runBench } from "../src/bench.js";
+import { buildBench, runBench, type QueryOutcome } from "../src/bench.js";
 import { projectDbPath, projectDir, projectId } from "../src/daemon/project.js";
 import { lcmHome } from "../src/lcm-home.js";
 import { createLcmPaths, type LcmPaths } from "../src/lcm-paths.js";
+import type { BenchRun } from "./bench-compare.mts";
 
 import { corpusConfigPath, isExcluded, readCorpusConfig, readMetaCwd, type Exclusion } from "../src/eval/corpus-policy.js";
 export { corpusConfigPath, isExcluded, readCorpusConfig } from "../src/eval/corpus-policy.js";
@@ -164,7 +166,15 @@ async function build(corpora: string[]): Promise<void> {
   }
 }
 
-async function run(corpora: string[]): Promise<void> {
+/** Refuses an existing file: a baseline overwritten by mistake cannot be rescored once its corpus grows. */
+export function saveRun(file: string, saved: BenchRun): void {
+  writeFileSync(file, `${JSON.stringify(saved, null, 2)}\n`, { flag: "wx" });
+}
+
+async function run(corpora: string[], saveTo?: string): Promise<void> {
+  // Checked before scoring too, so a long run does not end in a refused write.
+  if (saveTo && existsSync(saveTo)) throw new Error(`${saveTo} already exists. Save each run to a new file.`);
+  const saved: BenchRun["corpora"] = [];
   let hits = 0;
   let total = 0;
   let beatsGrep = 0;
@@ -187,8 +197,13 @@ async function run(corpora: string[]): Promise<void> {
     total += report.total;
     scored++;
     if (report.searchHitRate > report.grepHitRate) beatsGrep++;
+    const sessions = sessionCount(cwd);
+    if (saveTo) {
+      const { outcomes } = JSON.parse(readFileSync(result.out, "utf8")) as { outcomes: QueryOutcome[] };
+      saved.push({ corpus: cwd, sessions, outcomes });
+    }
     console.log(
-      `${label(cwd)} n=${String(report.total).padStart(3)}  sessions=${String(sessionCount(cwd)).padStart(4)}` +
+      `${label(cwd)} n=${String(report.total).padStart(3)}  sessions=${String(sessions).padStart(4)}` +
       `  search=${report.searchHitRate.toFixed(3)}  grep=${report.grepHitRate.toFixed(3)}` +
       `  empty=${report.emptyRate.toFixed(2)}  p95=${report.p95LatencyMs}ms`,
     );
@@ -198,6 +213,10 @@ async function run(corpora: string[]): Promise<void> {
     return;
   }
   console.log(`\npooled  ${hits}/${total} = ${(hits / total).toFixed(3)}   beats grep on ${beatsGrep}/${scored} corpora`);
+  if (saveTo) {
+    saveRun(saveTo, { corpora: saved });
+    console.log(`run saved to ${saveTo}`);
+  }
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
@@ -214,7 +233,7 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
   } else if (command === "build") {
     await build(corpora);
   } else if (command === "run") {
-    await run(corpora);
+    await run(corpora, process.argv[3]);
   } else {
     console.log(`Unknown command "${command}". Use \`build\` or \`run\`.`);
   }
