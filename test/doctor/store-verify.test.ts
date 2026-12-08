@@ -12,6 +12,7 @@ import { createLcmPaths, type LcmPaths } from "../../src/lcm-paths.js";
 import { ConversationStore } from "../../src/store/conversation-store.js";
 import { SummaryStore } from "../../src/store/summary-store.js";
 import { formatVerifyReport, verifyExitCode, verifyStores, type VerifyReport } from "../../src/doctor/store-verify.js";
+import { childEnvWithHome } from "../helpers/user-home.js";
 
 const runtime = vi.hoisted(() => ({ fts5: true }));
 vi.mock("../../src/db/features.js", async (original) => {
@@ -312,7 +313,7 @@ describe("verifyStores", () => {
 describe("lcm verify", () => {
   const cli = resolve("dist/bin/lcm.js");
   const run = (cwd: string, ...args: string[]) => spawnSync(process.execPath, [cli, "verify", ...args], {
-    cwd, encoding: "utf8", env: { ...process.env, LCM_HOME: paths.home, HOME: root, USERPROFILE: root },
+    cwd, encoding: "utf8", env: { ...childEnvWithHome(root), LCM_HOME: paths.home },
   });
 
   it("prints JSON and exits 0, 2 or 1 by the worst status", async () => {
