@@ -314,8 +314,10 @@ The daemon writes one JSON record per line to `~/.lossless-claude/logs/daemon.lo
 jq -c 'select(.cwd == "/path/to/project")' ~/.lossless-claude/logs/daemon.log*
 ```
 
-- **Requests**: one `request` record per request, with its route, status and duration. `/session-end`, `/compact` and `/session-start-compact` are logged at `info`, so a `/session-end` with no `/compact` after it is visible. `/tool-event`, `/health` and `/summarize-jobs/*` are logged at `debug`. A 5xx is logged at `error`, and a 4xx at `warn`. At `debug`, each request also gets a `request.start` record (route, `cwd`, `session_id`) when its body has been read, so a request that never completes still leaves a trace.
-- **Outcomes**: `compact.done`, `compact.skipped` (`reason`: `already-compacting`, `disabled`, `no_work`, `auto-compact-disabled`), `compact.sweep`, `promote.done` and `session_end.ingested`.
+- **Requests**: one `request` record per request, with its route, status and duration. `/session-end`, `/compact` and `/session-start-compact` are logged at `info`, so a `/session-end` with no `/compact` after it is visible. `/tool-event`, `/health` and `/summarize-jobs/*` are logged at `debug`. A 5xx is logged at `error`, and a 4xx at `warn`. At `debug`, each request also gets a `request.start` record (route, `cwd`, `session_id`) when its body has been read, so a request that never completes still leaves a trace. A `/ingest`, `/prompt-search` or `/restore` whose client disconnects before the answer gets no `request` record; it gets one `request.aborted` record (`info`) instead, with the route, `ms`, and `cwd` and `session_id` once the body was read, and no `status`. For `/prompt-search` and `/restore` that is a hook which gave up at its own timeout and closed the connection, as the command hooks, the Codex hooks and the OMP extension do, so the hints or context it asked for never reached the session. A timeout of the function-hooks module is not logged this way: its wait does not cancel the host's fetch (see `docs/hook-protocol.md`), so an answer that comes after it still finishes and gets an ordinary `request` record, while the module's Session snapshots count the call as unconfirmed. Other routes are not logged this way, because their hooks drop the connection by design. The OMP extension posts `/ingest` fire-and-forget as well, so its slower ingests also leave a `request.aborted` record.
+- **Ingest timing**: one `ingest.timing` record (`info`) at the end of each `/ingest` that reaches the project queue (not a rebuild, a cut repair, or an answer given before the queue, such as a validation error or a blocked Codex session), on success and on failure, with numbers and ids only: `cwd`, `session_id`, `client`, `queue_ms` (waiting for the project queue and its mutation lease), `main_ms` (the session's own capture), `discover_ms` (finding its subagent transcripts), `subagent_ms` (capturing them) and `total_ms`, plus `subagents_total`, `subagents_skipped` (already caught up: the stored cursor sits at the unchanged end of the transcript, so nothing was read), `subagents_guard_skipped` (a recorded failure whose transcript has not changed), `subagents_captured`, `subagents_failed` and `subagents_precheck_errors` (the caught-up check itself failed, so the transcript was captured instead). It is not part of the response. The in-process transcript scan and `/session-end` ingest through the same handler, so `ingest.timing` records do not pair one-to-one with `request` records.
+- **Outcomes**: `compact.done`, `compact.skipped` (`reason`: `already-compacting`, `disabled`, `no_work`, `auto-compact-disabled`, `partial`), `compact.source_changed` (a writer changed a pass's source while its model ran, so the run stopped; `summaries` counts the passes it published first), `compact.sweep`, `precompact.deferred` (one per request: PreCompact answered 202 because the estimated model calls exceed its reply budget, with `reason: "over-budget"`, `estimated_calls`, `raw_tokens` and `remaining_ms`; or because the summary was still running 3 s before that budget ran out, with `reason: "budget-expired"`, `budget_ms` and `elapsed_ms`, after a `precompact.mark_failed` warning with `reason: "lease-timeout"` when the session could not be marked for the restore within those 3 s), `precompact.estimate` (one per request whose reply budget was estimated, when its run ends: the estimate and its `decision` beside the run's `outcome`, `leaf_calls`, `condensed_calls` and `elapsed_ms`; fields in [hook-protocol.md](hook-protocol.md)), `promote.done` and `session_end.ingested`.
+- **Summarizer calls**: `summarizer.call` (`info`), one per `claude-process` call during `/compact`, failed and timed-out calls included: `outcome` (`ok`, `error`, `timeout`), `wall_ms` from spawn to exit, and, when the CLI's result parsed, its `duration_ms`, `duration_api_ms`, `input_tokens`, `output_tokens` and `thinking_tokens`.
 - **Transcript scan**: `scan.missing_cwd` (`debug`) reports the `sessions` skipped because their working directory no longer exists, once per scan with skipped candidates. They are eligible again when the directory returns.
 - **Failures**: `ingest.failed`, `route.failed`, `compact.failed`, `promote.failed`, `daemon_request.failed` (a follow-up request the daemon could not send to itself), `ingest.subagent_failed`, `daemon.crash` (with its scrubbed stack), `summarizer.fallback` (`from_provider` produced no summary, so `to_provider` summarized instead; the same endpoint at both ends when it is asked again after stopping at the output cap), and `summarizer.endpoint_unavailable` at startup, once per named endpoint left out because `missing_env` is unset.
   Errors serialized in `err` include a scrubbed `stack` when lcm frames are available: only source-relative file locations, lines and columns are retained, without error headers, function labels, dependency frames or absolute path prefixes. Compiled code uses `src/*.js` locations; a plugin bundle retains only its own `bundle/*.js` locations. SQLite errors include `code` and, when present, numeric `errcode` and scrubbed `errstr`. Their `message` is omitted because it can contain SQL or captured text; SQL parameters and other error properties are not serialized. Stack and string fields follow the project scrubber's existing omission rules while its patterns are pending or unavailable.
@@ -689,6 +691,8 @@ Valid provider values are:
 - `session-pool` (dedicated interactive workers, see below)
 
 Any other value fails config load, unless it names an endpoint in `llm.providers` (see below).
+
+`claude-process` runs `claude --print` without the user's settings, plugins or MCP servers, and with `MAX_THINKING_TOKENS=0` and no `CLAUDE_EFFORT` in its environment: a summary call gets no extended thinking, whatever the daemon inherited.
 
 `anthropic` and `openai` call their API through a client library: `@anthropic-ai/sdk` and `openai`. The `openai` provider also serves any OpenAI-compatible endpoint set in `llm.baseURL`, such as OpenRouter.
 - **Plugin install:** the plugin bundle includes both libraries.
@@ -1111,17 +1115,59 @@ unknown. Warnings remain off; nothing is injected or denied. See
 
 ### Backup
 
-The database is a single file per project. Back it up with:
+`lcm backup` copies lcm's databases while the daemon keeps running. Copying
+`db.sqlite` with `cp` is not safe: recent writes live in `db.sqlite-wal`, and a
+copy taken mid-write can be torn.
 
 ```bash
-cp ~/.lossless-claude/projects/<hash>/db.sqlite ~/.lossless-claude/projects/<hash>/db.sqlite.backup
+lcm backup                       # the current project's store and events database
+lcm backup --project <dir>       # another project's
+lcm backup --all                 # every project store, events database and group-index.sqlite
+lcm backup --all --out <dir>     # into <dir> instead of <lcm-home>/backups/<timestamp>
+lcm backup --all --json          # the result as JSON, for scripts
 ```
 
-Or use SQLite's online backup:
+Each database is copied with `VACUUM INTO` through a read-only connection: the
+copy holds every committed transaction, the write-ahead log's included, and no
+uncommitted one. Each database is its own snapshot, so `--all` does not capture one
+point in time across projects. While a large database is copied, the daemon keeps
+writing, but its write-ahead log cannot be checkpointed past the copy's start and
+grows until the copy finishes.
+
+The output directory mirrors the lcm home (`projects/<hash>/db.sqlite`,
+`events/<hash>.db`, `group-index.sqlite`) and must not exist yet; a backup never
+writes into an existing directory. Before writing, it checks that the output
+location can hold every database plus its write-ahead log, and that SQLite's
+temporary directory can hold the largest one. On Windows it also refuses an
+output directory that would put a copy's path over 251 characters: SQLite opens
+files without long-path support, so `MAX_PATH` applies to the copy and its
+`-journal` file even when long paths are enabled. Each copy is checked with
+`PRAGMA integrity_check` and its tables are counted. `manifest.json` is written
+last, only when every database succeeded, and records each copy's path, source
+path, sizes, row counts per table and timings.
+
+Exit codes: `0` the backup is complete; `1` refused before writing (the directory
+exists, not enough free space, a copy's path too long on Windows, no database to
+copy, or `--all` combined with `--project`); `2` at least one database failed, the others were still copied, and
+no manifest was written.
+
+The default location is on the same disk as the databases: it is a rollback copy,
+not disaster recovery. Pass `--out` on another disk for that. There is no retention:
+delete old backups by hand. `lcm sensitive purge` does not touch backups and lists
+the ones under `<lcm-home>/backups` that may still hold purged data.
+
+There is no restore command. To restore a database, hold the daemon offline,
+replace the file and remove its write-ahead log and shared-memory files, which
+belong to the replaced database:
 
 ```bash
-sqlite3 ~/.lossless-claude/projects/<hash>/db.sqlite ".backup /tmp/lcm-backup.sqlite"
+lcm daemon stop --hold
+cp <backup>/projects/<hash>/db.sqlite ~/.lossless-claude/projects/<hash>/db.sqlite
+rm -f ~/.lossless-claude/projects/<hash>/db.sqlite-wal ~/.lossless-claude/projects/<hash>/db.sqlite-shm
+lcm daemon start
 ```
+
+Restoring a database discards everything written to it after its backup.
 
 ## Per-agent configuration
 
@@ -1173,6 +1219,20 @@ one session start requests compaction for, oldest-first; a larger backlog drains
 across successive starts instead of bursting the summarizer. Set `hooks.disableAutoCompact`
 to turn the sweep off entirely. The request is fire-and-forget, so session start's
 latency is unaffected regardless of how large the backlog is.
+
+`compaction.liveLeafTrigger` (default `false`) compacts a running session in small
+steps instead of leaving a whole context window for PreCompact. After a hook's
+`/ingest` that stored new messages (not an import or replay; the transcript scan and
+SessionEnd never fire it), when the raw tokens outside the fresh tail reach
+`LCM_LEAF_CHUNK_TOKENS`, the daemon sends itself an unawaited, unforced `/compact` for
+that session (`work_class: "live"`), unless the session is already compacting or such
+a run failed for it in the last 10 minutes. That run summarizes the whole backlog
+outside the fresh tail, so PreCompact then finds about one leaf chunk left. If such a run
+is still in flight, PreCompact captures first, then waits for the run only when its
+estimated remainder and one more call fit the reply budget, and summarizes the
+residual; otherwise it answers 202 at once and the run produces the summary. The cost is a summarizer call roughly every
+`LCM_LEAF_CHUNK_TOKENS` of conversation while the session runs, and a backlog count
+on each such ingest.
 
 ### Agent worker exclusion
 
