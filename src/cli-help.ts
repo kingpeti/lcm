@@ -116,7 +116,38 @@ const HELP: Record<string, CommandHelp> = {
       ["lcm doctor --repair-manual-attribution", "Preview session attribution from raw store calls"],
       ["lcm doctor --repair-manual-attribution --apply", "Back up and attribute unique matches after lcm daemon stop --hold"],
     ],
-    notes: "Exits with code 1 if any check fails. Cleanup and attribution repair are separate, mutually exclusive modes and default to a dry run. Cleanup apply moves stores and event sidecars to <lcm-home>/trash/projects/<batch> and removes their group-index references; it never deletes their data. Attribution repair scans raw Claude/Codex transcripts across projects, matching normalized text/content arguments of calls whose name ends in lcm_store. Only one matching session permits a session_id update; ambiguous and unmatched memories stay unchanged. Apply retains each changed store's full database at the printed db.sqlite.bak-manual-attribution-* path. To revert, keep the daemon held offline, replace db.sqlite with its backup and remove db.sqlite-wal/db.sqlite-shm; this restores the entire database. Run lcm daemon start afterwards. Store lists and orphan ids show at most 20 entries followed by the remaining count; --verbose shows the full lists. Invalid project records are counted; cleanup preview lists them individually. Orphan summaries are reported without repair.",
+    notes: "Exits with code 1 if any check fails. Cleanup and attribution repair are separate, mutually exclusive modes and default to a dry run. Cleanup apply moves stores and event sidecars to <lcm-home>/trash/projects/<batch> and removes their group-index references; it never deletes their data. Attribution repair scans raw Claude/Codex transcripts across projects, matching normalized text/content arguments of calls whose name ends in lcm_store. Only one matching session permits a session_id update; ambiguous and unmatched memories stay unchanged. Apply retains each changed store's full database at the printed db.sqlite.bak-manual-attribution-* path. To revert, keep the daemon held offline, replace db.sqlite with its backup and remove db.sqlite-wal/db.sqlite-shm; this restores the entire database. Run lcm daemon start afterwards. Store lists and orphan ids show at most 20 entries followed by the remaining count; --verbose shows the full lists. Invalid project records are counted; cleanup preview lists them individually. Orphan summaries are reported without repair. For SQLite, FTS, summary DAG and context checks of the stores themselves, run lcm verify.",
+  },
+
+  verify: {
+    summary: "Read-only integrity checks of the current project's store (or every store).",
+    usage: "lcm verify [--all] [--full] [--json]",
+    options: [
+      ["--all", "Verify every project store instead of the current project's"],
+      ["--full", "Run PRAGMA integrity_check instead of quick_check"],
+      ["--json", "Output structured JSON"],
+    ],
+    examples: [
+      ["lcm verify", "Check the current project's store"],
+      ["lcm verify --all --full --json", "Check every store in depth, for scripts"],
+    ],
+    notes: "Opens each db.sqlite read-only without migrations, in one read snapshot, so it is safe while the daemon runs. Fail checks: S1 quick_check or integrity_check (including FTS5 indexes when the runtime has FTS5; otherwise a warning that the FTS index was not checked), S2 foreign keys, D1 summary sources in another conversation, D2 summaries without sources, D4 summary cycles, C1 context items in another conversation, C2 context coverage (messages covered 0 or several times). Warn checks: D3 summary depth order, C3 orphan summaries, F1 FTS rows missing or without a source row, T1 transcript cursors past the end of their file (stat only). A check whose tables are missing is skipped. Exits 0 when everything passes, 1 on any failure, 2 on warnings only, and 1 when there is no store to verify (the current project has none, or --all finds none). Not available through MCP.",
+  },
+
+  backup: {
+    summary: "Copy lcm databases into a new directory with VACUUM INTO, safe while the daemon runs.",
+    usage: "lcm backup [--all | --project <cwd>] [--out <dir>] [--json]",
+    options: [
+      ["--all", "Every project store, events database and the group index"],
+      ["--project <cwd>", "That directory's project store and events database (default: the current directory)"],
+      ["--out <dir>", "A directory that must not exist yet (default: <lcm-home>/backups/<timestamp>)"],
+      ["--json", "Output the result as JSON"],
+    ],
+    examples: [
+      ["lcm backup", "Back up the current project"],
+      ["lcm backup --all --out /mnt/external/lcm-backup", "Back up everything to another disk"],
+    ],
+    notes: "Each database is its own consistent snapshot; --all does not capture one point in time across databases. The copy mirrors the lcm home's layout, is integrity-checked, and manifest.json (sizes, source paths, row counts) is written last, only when every database succeeded. Exit 0: complete; 1: refused before writing (directory exists, not enough free space, a copy's path over 251 characters on Windows, nothing to back up, or --all with --project); 2: some databases failed and no manifest was written. A backup on the same disk is a rollback copy, not disaster recovery. There is no restore command or retention: restore by hand with the daemon held offline (see docs/configuration.md).",
   },
 
   search: {
@@ -490,6 +521,8 @@ const GROUPS = [
       { name: "daemon start|stop|restart", summary: "Manage the context daemon" },
       { name: "status [--json]", summary: "Daemon status and project memory stats" },
       { name: "doctor", summary: "Diagnostics: daemon, hooks, MCP, summarizer" },
+      { name: "backup [--all] [--json]", summary: "Snapshot lcm databases into a new directory" },
+      { name: "verify [--all] [--full] [--json]", summary: "Read-only store integrity checks" },
       { name: "eval summarizer", summary: "Compare summarizers in a local JSON and HTML report" },
       { name: "mcp", summary: "Start the MCP server (stdio transport)" },
     ],

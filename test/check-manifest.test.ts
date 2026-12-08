@@ -169,6 +169,38 @@ describe("checkManifest — rule (b): version parity", () => {
     const findings = checkManifest(root);
     expect(findings).toEqual([]);
   });
+
+  describe("a plugin-only release <version>-kp.<n>", () => {
+    function writeRelease(root: string, pluginVersion: string, marketplaceVersion: string, ref: string) {
+      writePackageJson(root, { dependencies: { openai: "^6.0.0" } });
+      writeDistFile(root, "index.js", `import OpenAI from "openai";\n`);
+      writeFileSync(join(root, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "lcm", version: pluginVersion }) + "\n");
+      writeFileSync(
+        join(root, ".claude-plugin", "marketplace.json"),
+        JSON.stringify({ name: "kingpeti-lcm", plugins: [{ name: "lcm", version: marketplaceVersion, source: { source: "github", repo: "kingpeti/lcm", ref } }] }) + "\n",
+      );
+    }
+
+    it("passes when both plugin manifests name it and the ref is its own tag", () => {
+      const root = makeFixture();
+      writeRelease(root, "1.0.0-kp.6", "1.0.0-kp.6", "v1.0.0-kp.6");
+      expect(checkManifest(root)).toEqual([]);
+    });
+
+    it("fails when the ref still names the package version's tag", () => {
+      const root = makeFixture();
+      writeRelease(root, "1.0.0-kp.6", "1.0.0-kp.6", "v1.0.0");
+      expect(checkManifest(root).some((f) => f.includes("ref mismatch") && f.includes("expected v1.0.0-kp.6"))).toBe(true);
+    });
+
+    it("fails when the marketplace disagrees, the suffix is another prerelease, or it is of another version", () => {
+      for (const [pluginVersion, marketplaceVersion] of [["1.0.0-kp.6", "1.0.0-kp.5"], ["1.0.0-rc.1", "1.0.0-rc.1"], ["1.0.1-kp.6", "1.0.1-kp.6"], ["1.0.0-kp.", "1.0.0-kp."]]) {
+        const root = makeFixture();
+        writeRelease(root, pluginVersion, marketplaceVersion, `v${pluginVersion}`);
+        expect(checkManifest(root).some((f) => f.includes("Version mismatch")), `${pluginVersion} / ${marketplaceVersion}`).toBe(true);
+      }
+    });
+  });
 });
 
 describe("syncVersions", () => {
@@ -232,6 +264,24 @@ describe("syncVersions", () => {
     after.plugins[0].source.ref = "v1.0.0";
     writeFileSync(marketplacePath, JSON.stringify(after, null, 2) + "\n");
     expect(checkManifest(root).some((f) => f.includes("ref mismatch"))).toBe(true);
+  });
+
+  it("keeps plugin.json's -kp.<n> suffix and pins the github ref to that version's tag", () => {
+    const root = makeFixture();
+    writePackageJson(root, { version: "1.0.0" });
+    writeFileSync(join(root, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "lcm", version: "1.0.0-kp.6" }, null, 2) + "\n");
+    const marketplacePath = join(root, ".claude-plugin", "marketplace.json");
+    writeFileSync(
+      marketplacePath,
+      JSON.stringify({ name: "kingpeti-lcm", plugins: [{ name: "lcm", version: "1.0.0-kp.5", source: { source: "github", repo: "kingpeti/lcm", ref: "v1.0.0" } }] }, null, 2) + "\n",
+    );
+
+    expect(syncVersions(root, "1.0.0").pluginVersion).toBe("1.0.0-kp.6");
+
+    expect(JSON.parse(readFileSync(join(root, ".claude-plugin", "plugin.json"), "utf8")).version).toBe("1.0.0-kp.6");
+    expect(JSON.parse(readFileSync(marketplacePath, "utf8")).plugins[0]).toMatchObject({ version: "1.0.0-kp.6", source: { ref: "v1.0.0-kp.6" } });
+    writeDistFile(root, "index.js", `export const x = 1;\n`);
+    expect(checkManifest(root).filter((finding) => finding.includes("mismatch"))).toEqual([]);
   });
 
   it("throws a clear error when marketplace.json has no plugins[0]", () => {

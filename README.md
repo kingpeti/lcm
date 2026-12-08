@@ -201,7 +201,10 @@ lcm uninstall              # remove hooks, MCP, and config
 lcm doctor                 # diagnostics, bounded store lists (stale, record-less) and orphan-summary ids
 lcm doctor --verbose       # complete store lists, orphan ids and event details
 lcm doctor --repair-manual-attribution # preview manual memory session attribution; explicit --apply requires an offline hold and backs up each changed store
+lcm backup --all           # consistent copies of every lcm database, safe while the daemon runs
 lcm diagnose               # scan recent sessions for hook failures
+lcm verify                 # read-only integrity checks of this project's store; exits 0 ok, 1 fail or no store, 2 warnings only
+lcm verify --all --full --json # every store, PRAGMA integrity_check instead of quick_check, machine-readable
 lcm status                 # daemon + summarizer mode
 lcm -V                     # version
 

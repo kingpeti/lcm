@@ -1,20 +1,20 @@
 {
-  "name": "lossless-claude",
+  "name": "kingpeti-lcm",
   "description": "Lossless context management — DAG-based summarization that preserves every message",
   "owner": {
-    "name": "Pedro",
-    "url": "https://github.com/ipedro"
+    "name": "kingpeti",
+    "url": "https://github.com/kingpeti"
   },
   "plugins": [
     {
       "name": "lcm",
       "source": {
         "source": "github",
-        "repo": "lossless-claude/lcm",
-        "ref": "v0.16.0"
+        "repo": "kingpeti/lcm",
+        "ref": "v0.16.0-kp.7"
       },
       "description": "Lossless context management — DAG-based summarization that preserves every message",
-      "version": "0.16.0",
+      "version": "0.16.0-kp.7",
       "strict": true
     }
   ]
