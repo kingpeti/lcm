@@ -2212,6 +2212,147 @@ describe("PreCompact reply budget", () => {
     }
   }, 15_000);
 
+  describe("precompact.estimate", () => {
+    const recordingLog = () => ({ ...noopDaemonLog, write: vi.fn<DaemonLog["write"]>() });
+    const estimates = (log: ReturnType<typeof recordingLog>) => log.write.mock.calls
+      .filter(([, event]) => event === "precompact.estimate").map(([, , fields]) => fields);
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+    });
+
+    it("pairs a deferred PreCompact's estimate with the run that went on after the 202", async () => {
+      vi.stubEnv("LCM_LEAF_CHUNK_TOKENS", "1000");
+      vi.stubEnv("LCM_CONDENSED_TARGET_TOKENS", "100");
+      const cwd = mkdtempSync(join(tmpdir(), "lcm-estimate-deferred-"));
+      dirs.push(cwd);
+      const transcriptPath = writeBacklog(cwd, "estimate-deferred");
+      let leafCalls = 0;
+      let condensedCalls = 0;
+      vi.mocked(createOpenAISummarizer).mockReturnValueOnce(async (_text, _aggressive, ctx) => {
+        if (ctx?.isCondensed) {
+          condensedCalls += 1;
+          return "condensed summary";
+        }
+        leafCalls += 1;
+        // Long enough that the leaf summaries reach the condensed pass's minimum input.
+        return [...Array(30).keys()].map((index) => `point ${index}`).join(", ");
+      });
+      const log = recordingLog();
+      const { res, replied } = replyRecorder();
+      await createCompactHandler(makeConfig("openai"), paths, undefined, log)({} as IncomingMessage, res, JSON.stringify({
+        session_id: "estimate-deferred", cwd, transcript_path: transcriptPath, capture_required: true, reply_budget_ms: 1_000,
+      }));
+      expect((await replied).status).toBe(202);
+      // Each message overflows a chunk holding another, so the plan sees more leaf calls than the formula.
+      expect(leafCalls).toBeGreaterThan(1);
+      expect(condensedCalls).toBeGreaterThan(0);
+      const records = estimates(log);
+      expect(records).toEqual([{
+        cwd: expect.any(String), session_id: "estimate-deferred", budget_ms: 1_000, remaining_ms: expect.any(Number),
+        raw_formula_calls: expect.any(Number), planned_leaf_calls: leafCalls, estimated_ms: expect.any(Number),
+        decision: "defer", in_flight: false, deferred: "over-budget", outcome: "compacted",
+        leaf_calls: leafCalls, condensed_calls: condensedCalls, elapsed_ms: expect.any(Number),
+      }]);
+      expect(records[0]?.estimated_ms).toBe(Number(records[0]?.raw_formula_calls) * 30_000);
+      expect(Number(records[0]?.raw_formula_calls)).toBeLessThan(leafCalls);
+      expect(Number(records[0]?.remaining_ms)).toBeLessThanOrEqual(1_000);
+    });
+
+    it("records a run the estimate let through as answered", async () => {
+      const cwd = mkdtempSync(join(tmpdir(), "lcm-estimate-in-budget-"));
+      dirs.push(cwd);
+      const transcriptPath = writeBacklog(cwd, "estimate-in-budget");
+      vi.mocked(createOpenAISummarizer).mockReturnValueOnce(async () => "summary within the budget");
+      const log = recordingLog();
+      const { res, replied } = replyRecorder();
+      await createCompactHandler(makeConfig("openai"), paths, undefined, log)({} as IncomingMessage, res, JSON.stringify({
+        session_id: "estimate-in-budget", cwd, transcript_path: transcriptPath, capture_required: true, reply_budget_ms: 600_000,
+      }));
+      expect((await replied).status).toBe(200);
+      expect(estimates(log)).toEqual([expect.objectContaining({
+        decision: "run", in_flight: false, deferred: null, outcome: "compacted", planned_leaf_calls: 1, leaf_calls: 1,
+      })]);
+    });
+
+    it("records a run the estimate let through that ran past the budget", async () => {
+      const cwd = mkdtempSync(join(tmpdir(), "lcm-estimate-expired-"));
+      dirs.push(cwd);
+      const transcriptPath = writeBacklog(cwd, "estimate-expired");
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      vi.mocked(createOpenAISummarizer).mockReturnValueOnce(async () => {
+        entered.resolve();
+        await resume.promise;
+        return "summary finished after the reply";
+      });
+      const log = recordingLog();
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      const compacting = createCompactHandler(makeConfig("openai"), paths, undefined, log)({} as IncomingMessage,
+        replyRecorder().res, JSON.stringify({
+          session_id: "estimate-expired", cwd, transcript_path: transcriptPath, capture_required: true, reply_budget_ms: 600_000,
+        }));
+      try {
+        await Promise.race([entered.promise, compacting.then(() => { throw new Error("handler ended before its model call"); })]);
+        await vi.advanceTimersByTimeAsync(600_000 - 3_000);
+      } finally {
+        resume.resolve();
+        await compacting;
+      }
+      expect(estimates(log)).toEqual([expect.objectContaining({
+        decision: "run", deferred: "budget-expired", outcome: "compacted", leaf_calls: 1, elapsed_ms: 600_000 - 3_000,
+      })]);
+    }, 15_000);
+
+    it("records a PreCompact that left the summary to a run in flight, and nothing for a run without a budget", async () => {
+      vi.stubEnv("LCM_LEAF_CHUNK_TOKENS", "1000");
+      const log = recordingLog();
+      const run = await startIncrementalRun("estimate-in-flight", log);
+      try {
+        const { res, replied } = replyRecorder();
+        await run.handler({} as IncomingMessage, res, JSON.stringify({
+          session_id: "estimate-in-flight", cwd: run.cwd, transcript_path: run.transcriptPath,
+          capture_required: true, reply_budget_ms: 20_000,
+        }));
+        expect((await replied).status).toBe(202);
+      } finally {
+        run.resume.resolve();
+        await run.incremental;
+      }
+      expect(estimates(log)).toEqual([expect.objectContaining({
+        decision: "defer", in_flight: true, deferred: "over-budget", outcome: "none", leaf_calls: 0, condensed_calls: 0,
+      })]);
+    }, 15_000);
+
+    it("keeps the wait decision of a PreCompact that waited out a run in flight and then ran the residual", async () => {
+      vi.stubEnv("LCM_LEAF_CHUNK_TOKENS", "1000");
+      const log = recordingLog();
+      const run = await startIncrementalRun("estimate-wait", log);
+      try {
+        const before = await readMessageCount(run.cwd, "estimate-wait");
+        const { res, replied } = replyRecorder();
+        const precompact = run.handler({} as IncomingMessage, res, JSON.stringify({
+          session_id: "estimate-wait", cwd: run.cwd, transcript_path: run.transcriptPath,
+          capture_required: true, reply_budget_ms: 600_000,
+        }));
+        // Its capture before waiting has stored the tail, so it found the run in flight.
+        await vi.waitFor(async () => expect(await readMessageCount(run.cwd, "estimate-wait")).toBe(before + 1),
+          { timeout: 5_000, interval: 50 });
+        run.resume.resolve();
+        await run.incremental;
+        expect((await replied).status).toBe(200);
+        await precompact;
+      } finally {
+        run.resume.resolve();
+        await run.incremental;
+      }
+      const records = estimates(log);
+      expect(records).toEqual([expect.objectContaining({ decision: "wait", in_flight: true, deferred: null, outcome: "no_work" })]);
+      // Taken before the wait: the residual's own estimate would leave less than one call's worth of the budget unspent.
+      expect(Number(records[0]?.remaining_ms)).toBeGreaterThan(600_000 - 30_000);
+    }, 15_000);
+  });
+
   describe("when the reply budget runs out mid-summary", () => {
     const request = {} as IncomingMessage;
     const recordingLog = () => ({ ...noopDaemonLog, write: vi.fn<DaemonLog["write"]>() });
