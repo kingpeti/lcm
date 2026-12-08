@@ -12,7 +12,8 @@
 //       both declared only as peers.
 //   (b) package.json, .claude-plugin/plugin.json and
 //       .claude-plugin/marketplace.json (plugins[0].version) all name the
-//       same version. Nothing else keeps them in step.
+//       same version, or the two plugin manifests name a plugin-only release
+//       of it (`<version>-kp.<n>`). Nothing else keeps them in step.
 //
 // An empty dist/ or a scan that finds zero files or zero imports is treated
 // as a failure, not a pass — that is the exact shape of the bug this script
@@ -141,22 +142,29 @@ function checkVersionParity(root, pkg) {
 
   const pkgVersion = pkg.version;
   const pluginVersion = plugin.version;
+  // A plugin-only release of the same package build is `<package version>-kp.<n>`: the bundle
+  // embeds package.json's version, so bumping it would change the bundle and its daemon checks.
+  const pluginOnlyPrefix = `${pkgVersion}-kp.`;
+  const pluginMatchesPackage = pluginVersion === pkgVersion
+    || (typeof pluginVersion === "string" && pluginVersion.startsWith(pluginOnlyPrefix)
+      && /^\d+$/.test(pluginVersion.slice(pluginOnlyPrefix.length)));
   const findings = [];
-  if (!(pkgVersion === pluginVersion && pkgVersion === marketplaceVersion)) {
+  if (!(pluginMatchesPackage && pluginVersion === marketplaceVersion)) {
     findings.push(
       `Version mismatch: package.json=${pkgVersion}, .claude-plugin/plugin.json=${pluginVersion}, ` +
       `.claude-plugin/marketplace.json plugins[0].version=${marketplaceVersion}. ` +
-      `Run "node scripts/sync-versions.mjs" to bring plugin.json and marketplace.json in line with package.json.`,
+      `plugin.json and marketplace.json must agree and name ${pkgVersion} or ${pluginOnlyPrefix}<n>. ` +
+      `Run "node scripts/sync-versions.mjs" to write package.json's version into both, keeping plugin.json's -kp.<n> suffix.`,
     );
   }
 
   // A github source installs from `ref`; it must name this version's tag, or a
   // fresh install fetches the default branch under the released version's label.
   const source = marketplace.plugins[0].source;
-  if (source?.source === "github" && source.ref !== `v${pkgVersion}`) {
+  if (source?.source === "github" && source.ref !== `v${pluginVersion}`) {
     findings.push(
       `Marketplace ref mismatch: .claude-plugin/marketplace.json plugins[0].source.ref=${source.ref ?? "(unset)"}, ` +
-      `expected v${pkgVersion}. Run "node scripts/sync-versions.mjs".`,
+      `expected v${pluginVersion}. Run "node scripts/sync-versions.mjs".`,
     );
   }
   return findings;
