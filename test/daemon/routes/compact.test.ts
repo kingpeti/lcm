@@ -1,4 +1,5 @@
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import type { IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -14,7 +15,10 @@ import { createLcmPaths } from "../../../src/lcm-paths.js";
 import { DaemonClient } from "../../../src/daemon/client.js";
 import { clearReplayState, createReplayRun, replaySessionsToClear } from "../../../src/replay-resume.js";
 import { EventsDb } from "../../../src/hooks/events-db.js";
+import { wasSessionJustCompacted } from "../../../src/db/session-compactions.js";
 import { eventsDbPath } from "../../../src/db/events-path.js";
+import { SessionCapture } from "../../../src/capture.js";
+import { noopDaemonLog, type DaemonLog } from "../../../src/daemon/log.js";
 
 const paths = createLcmPaths(lcmHome());
 
@@ -61,14 +65,15 @@ import { createOmpProcessSummarizer } from "../../../src/llm/omp-process.js";
 import { createAnthropicSummarizer } from "../../../src/llm/anthropic.js";
 import { createOpenAISummarizer } from "../../../src/llm/openai.js";
 import { scheduleProjectLanguageDetection } from "../../../src/daemon/project-language.js";
-import { createCompactHandler, buildCompactionMessage, markCompacting } from "../../../src/daemon/routes/compact.js";
+import {
+  createCompactHandler, buildCompactionMessage, markCompacting, liveCompactionAllowed, LIVE_COMPACTION_RETRY_MS,
+} from "../../../src/daemon/routes/compact.js";
 import { createIngestHandler } from "../../../src/daemon/routes/ingest.js";
 import { createReplayResetHandler } from "../../../src/daemon/routes/replay-reset.js";
 import { enqueue, withProjectMutation } from "../../../src/daemon/project-queue.js";
 import { WorkerStore } from "../../../src/store/worker-store.js";
 import { clearConversationForRebuild } from "../../../src/claude-rebuild.js";
 import { countContextCoverage } from "../../../src/store/context-coverage.js";
-import { noopDaemonLog } from "../../../src/daemon/log.js";
 import type { DaemonConfig } from "../../../src/daemon/config.js";
 
 function mockRes() {
@@ -1971,5 +1976,757 @@ describe("replay restart during compaction", () => {
     await createReplayResetHandler(paths)({} as any, response.res, body);
     expect(response.res.writeHead.mock.calls[0][0]).toBe(400);
     expect(response.getBody()).toEqual({ error });
+  });
+});
+
+describe("PreCompact reply budget", () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  function writeBacklog(cwd: string, sessionId: string): string {
+    const transcriptPath = join(cwd, `${sessionId}.jsonl`);
+    writeFileSync(transcriptPath, Array.from({ length: 20 }, (_, index) => JSON.stringify({
+      message: { role: index % 2 ? "assistant" : "user",
+        content: `message ${index} ${"content for compaction ".repeat(100)}` },
+    })).join("\n") + "\n");
+    return transcriptPath;
+  }
+
+  function replyRecorder() {
+    const replied = Promise.withResolvers<{ status: number; body: Record<string, unknown> }>();
+    let status = 0;
+    const res = {
+      writeHead: vi.fn((code: number) => { status = code; return res; }),
+      end: vi.fn((data?: string) => { replied.resolve({ status, body: JSON.parse(data || "{}") }); }),
+    } as any;
+    return { res, replied: replied.promise };
+  }
+
+  function justCompacted(cwd: string, sessionId: string): boolean {
+    const db = new DatabaseSync(projectDbPath(cwd, paths));
+    try {
+      return wasSessionJustCompacted(db, sessionId);
+    } finally {
+      db.close();
+    }
+  }
+
+  it("answers 202 after Capture when the estimated summary cannot fit, then finishes the summary", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "lcm-precompact-deferred-"));
+    dirs.push(cwd);
+    const transcriptPath = writeBacklog(cwd, "deferred");
+    const resume = Promise.withResolvers<void>();
+    let calls = 0;
+    vi.mocked(createOpenAISummarizer).mockReturnValueOnce(async () => {
+      calls += 1;
+      await resume.promise;
+      return "summary of the deferred backlog";
+    });
+    const { res, replied } = replyRecorder();
+    const compacting = createCompactHandler(makeConfig("openai"), paths)({} as any, res, JSON.stringify({
+      session_id: "deferred", cwd, transcript_path: transcriptPath, capture_required: true, reply_budget_ms: 1_000,
+    }));
+    try {
+      const reply = await Promise.race([replied, compacting.then(() => { throw new Error("handler ended before replying"); })]);
+      expect(reply.status).toBe(202);
+      expect(reply.body).toMatchObject({
+        captureOutcome: { status: "completed", messages: 20 },
+        summaryOutcome: { status: "deferred", reason: "over-budget" },
+      });
+      expect(await readMessageCount(cwd, "deferred")).toBe(20);
+      // The restore after this PreCompact runs while the summary is still being written.
+      expect(justCompacted(cwd, "deferred")).toBe(true);
+    } finally {
+      resume.resolve();
+      await compacting;
+    }
+    expect(calls).toBeGreaterThan(0);
+    expect(res.end).toHaveBeenCalledTimes(1);
+    expect(await readSummaryCount(cwd, "deferred")).toBeGreaterThan(0);
+    const observations = new EventsDb(eventsDbPath(cwd, paths));
+    try {
+      expect(observations.getHookObservationSummary("deferred")).toEqual(expect.arrayContaining([
+        expect.objectContaining({ operation: "summary", status: "completed", count: 1 }),
+      ]));
+    } finally {
+      observations.close();
+    }
+  }, 10_000);
+
+  it("waits for the summary when the estimate fits the budget", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "lcm-precompact-in-budget-"));
+    dirs.push(cwd);
+    const transcriptPath = writeBacklog(cwd, "in-budget");
+    vi.mocked(createOpenAISummarizer).mockReturnValueOnce(async () => "summary within the budget");
+    const { res, replied } = replyRecorder();
+    await createCompactHandler(makeConfig("openai"), paths)({} as any, res, JSON.stringify({
+      session_id: "in-budget", cwd, transcript_path: transcriptPath, capture_required: true, reply_budget_ms: 600_000,
+    }));
+    const reply = await replied;
+    expect(reply.status).toBe(200);
+    expect(reply.body.summaryOutcome).toMatchObject({ status: "completed" });
+  });
+
+  // 2147483648 ms is past the longest delay a timer honours.
+  it.each([0, -1, 1.5, "110000", 2_147_483_648])("rejects reply_budget_ms %j", async (budget) => {
+    const { res, replied } = replyRecorder();
+    await createCompactHandler(makeConfig("openai"), paths)({} as any, res, JSON.stringify({
+      session_id: "bad-budget", cwd: tmpdir(), capture_required: true, reply_budget_ms: budget,
+    }));
+    expect((await replied).status).toBe(400);
+  });
+
+  it("leaves an unforced run to the engine's thresholds", async () => {
+    vi.stubEnv("LCM_LEAF_CHUNK_TOKENS", "1000000");
+    try {
+      const cwd = mkdtempSync(join(tmpdir(), "lcm-unforced-"));
+      dirs.push(cwd);
+      const transcriptPath = writeBacklog(cwd, "unforced");
+      const summarize = vi.fn(async () => "unexpected summary");
+      vi.mocked(createOpenAISummarizer).mockReturnValueOnce(summarize);
+      const { res, replied } = replyRecorder();
+      await createCompactHandler(makeConfig("openai"), paths)({} as any, res, JSON.stringify({
+        session_id: "unforced", cwd, transcript_path: transcriptPath, force: false,
+      }));
+      expect((await replied).body).toMatchObject({ replayOutcome: "no_work" });
+      expect(summarize).not.toHaveBeenCalled();
+      // No restore follows an unforced run, so it must not claim the session was just compacted.
+      expect(justCompacted(cwd, "unforced")).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  async function startIncrementalRun(sessionId: string, log: DaemonLog = noopDaemonLog) {
+    const cwd = mkdtempSync(join(tmpdir(), `lcm-${sessionId}-`));
+    dirs.push(cwd);
+    const transcriptPath = writeBacklog(cwd, sessionId);
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    vi.mocked(createOpenAISummarizer).mockReturnValueOnce(async () => {
+      entered.resolve();
+      await resume.promise;
+      return "summary of an incremental leaf";
+    });
+    const handler = createCompactHandler(makeConfig("openai"), paths, undefined, log);
+    const incremental = handler({} as any, replyRecorder().res, JSON.stringify({
+      session_id: sessionId, cwd, transcript_path: transcriptPath, force: false,
+    }));
+    await Promise.race([entered.promise, incremental.then(() => { throw new Error("incremental run did not reach its LLM"); })]);
+    appendFileSync(transcriptPath, JSON.stringify({ message: { role: "user", content: "tail after the incremental run" } }) + "\n");
+    return { cwd, transcriptPath, handler, incremental, resume };
+  }
+
+  it("lets a PreCompact wait out an incremental run, then summarize the residual", async () => {
+    vi.stubEnv("LCM_LEAF_CHUNK_TOKENS", "1000");
+    const run = await startIncrementalRun("wait-incremental");
+    try {
+      const { res, replied } = replyRecorder();
+      const precompact = run.handler({} as any, res, JSON.stringify({
+        session_id: "wait-incremental", cwd: run.cwd, transcript_path: run.transcriptPath,
+        capture_required: true, reply_budget_ms: 600_000,
+      }));
+      const early = await Promise.race([replied.then(() => "replied"), new Promise((resolve) => setTimeout(resolve, 500, "waiting"))]);
+      expect(early).toBe("waiting");
+      run.resume.resolve();
+      await run.incremental;
+      const reply = await replied;
+      await precompact;
+      expect(reply.status).toBe(200);
+      expect(reply.body.captureOutcome).toMatchObject({ status: "completed", messages: 1 });
+      expect(reply.body.summaryOutcome).not.toMatchObject({ reason: "busy" });
+    } finally {
+      run.resume.resolve();
+      await run.incremental;
+      vi.unstubAllEnvs();
+    }
+  }, 15_000);
+
+  it("captures before waiting for an incremental run, so a transcript rewritten meanwhile is not stored", async () => {
+    vi.stubEnv("LCM_LEAF_CHUNK_TOKENS", "1000");
+    const run = await startIncrementalRun("capture-before-wait");
+    try {
+      const before = await readMessageCount(run.cwd, "capture-before-wait");
+      const { res, replied } = replyRecorder();
+      const precompact = run.handler({} as any, res, JSON.stringify({
+        session_id: "capture-before-wait", cwd: run.cwd, transcript_path: run.transcriptPath,
+        capture_required: true, reply_budget_ms: 600_000,
+      }));
+      // While the PreCompact waits for the run, the tail it was asked to capture is stored.
+      await vi.waitFor(async () => expect(await readMessageCount(run.cwd, "capture-before-wait")).toBe(before + 1),
+        { timeout: 5_000, interval: 50 });
+      // A parallel PreCompact hook then folds that row in the transcript.
+      const folded = "[tokenade:elided 9 tokens on cold resume — recover: tokenade expand-ref 0123456789ab]";
+      writeFileSync(run.transcriptPath, readFileSync(run.transcriptPath, "utf8").replace("tail after the incremental run", folded));
+      run.resume.resolve();
+      await run.incremental;
+      await replied;
+      await precompact;
+      const contents = await readMessageContents(run.cwd, "capture-before-wait");
+      expect(contents).toContain("tail after the incremental run");
+      expect(contents).not.toContain(folded);
+    } finally {
+      run.resume.resolve();
+      await run.incremental;
+      vi.unstubAllEnvs();
+    }
+  }, 15_000);
+
+  it.each([20_000, 100_000])("answers 202 at once when an incremental run cannot finish within a %i ms budget", async (budget) => {
+    vi.stubEnv("LCM_LEAF_CHUNK_TOKENS", "1000");
+    const sessionId = `no-room-incremental-${budget}`;
+    const log = { ...noopDaemonLog, write: vi.fn<DaemonLog["write"]>() };
+    const run = await startIncrementalRun(sessionId, log);
+    try {
+      const { res, replied } = replyRecorder();
+      const begin = Date.now();
+      await run.handler({} as any, res, JSON.stringify({
+        session_id: sessionId, cwd: run.cwd, transcript_path: run.transcriptPath,
+        capture_required: true, reply_budget_ms: budget,
+      }));
+      const reply = await replied;
+      // The run's remainder is several calls; waiting for it would only end in the busy skip.
+      expect(Date.now() - begin).toBeLessThan(5_000);
+      expect(reply.status).toBe(202);
+      expect(reply.body.captureOutcome).toMatchObject({ status: "completed", messages: 1 });
+      expect(reply.body.summaryOutcome).toMatchObject({ status: "deferred", reason: "over-budget" });
+      expect(log.write).toHaveBeenCalledWith("info", "precompact.deferred", expect.objectContaining({
+        session_id: sessionId, reason: "over-budget", in_flight: true,
+      }));
+      expect(justCompacted(run.cwd, sessionId)).toBe(true);
+      const observations = new EventsDb(eventsDbPath(run.cwd, paths));
+      try {
+        expect(observations.getHookObservationSummary(sessionId)).toEqual(expect.arrayContaining([
+          expect.objectContaining({ operation: "capture", status: "completed", count: 1 }),
+          expect.objectContaining({ operation: "summary", status: "deferred", reason: "over-budget", count: 1 }),
+        ]));
+      } finally {
+        observations.close();
+      }
+    } finally {
+      run.resume.resolve();
+      await run.incremental;
+      vi.unstubAllEnvs();
+    }
+  }, 15_000);
+
+  describe("when the reply budget runs out mid-summary", () => {
+    const request = {} as IncomingMessage;
+    const recordingLog = () => ({ ...noopDaemonLog, write: vi.fn<DaemonLog["write"]>() });
+    const deferrals = (log: ReturnType<typeof recordingLog>) => log.write.mock.calls
+      .filter(([, event]) => event === "precompact.deferred").map(([, , fields]) => fields);
+    // The handler's timers and its clock are faked, so the budget it spends is the test's alone;
+    // SQLite, setImmediate yields and promises stay real.
+    const fakeHandlerTimers = () => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    // A test that times out skips its finally; later tests must not inherit its fake clock.
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+    });
+
+    it("answers 202 during a model call after marking the session, then stores the summary", async () => {
+      const cwd = mkdtempSync(join(tmpdir(), "lcm-budget-expired-call-"));
+      dirs.push(cwd);
+      const transcriptPath = writeBacklog(cwd, "expired-call");
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      vi.mocked(createOpenAISummarizer).mockReturnValueOnce(async () => {
+        entered.resolve();
+        await resume.promise;
+        return "summary finished after the reply";
+      });
+      const log = recordingLog();
+      const { res, replied } = replyRecorder();
+      fakeHandlerTimers();
+      const compacting = createCompactHandler(makeConfig("openai"), paths, undefined, log)(request, res, JSON.stringify({
+        session_id: "expired-call", cwd, transcript_path: transcriptPath, capture_required: true, reply_budget_ms: 600_000,
+      }));
+      try {
+        await Promise.race([entered.promise, compacting.then(() => { throw new Error("handler ended before its model call"); })]);
+        // Answered 3 s before the budget runs out, not at the budget itself.
+        await vi.advanceTimersByTimeAsync(600_000 - 3_000 - 1);
+        expect(res.end).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(res.end).toHaveBeenCalledTimes(1);
+        const reply = await replied;
+        expect(reply.status).toBe(202);
+        expect(reply.body).toMatchObject({
+          captureOutcome: { status: "completed", messages: 20 },
+          summaryOutcome: { status: "deferred", reason: "budget-expired" },
+        });
+        // The restore after this PreCompact runs while the summary is still being written.
+        expect(justCompacted(cwd, "expired-call")).toBe(true);
+        expect(await readSummaryCount(cwd, "expired-call")).toBe(0);
+      } finally {
+        resume.resolve();
+        await compacting;
+        vi.useRealTimers();
+      }
+      expect(res.end).toHaveBeenCalledTimes(1);
+      expect(await readSummaryCount(cwd, "expired-call")).toBeGreaterThan(0);
+      expect(log.write).toHaveBeenCalledWith("info", "precompact.deferred", expect.objectContaining({
+        session_id: "expired-call", reason: "budget-expired", budget_ms: 600_000, elapsed_ms: 600_000 - 3_000,
+      }));
+      expect(log.write).toHaveBeenCalledWith("info", "compact.done", expect.objectContaining({ session_id: "expired-call" }));
+      expect(log.write).not.toHaveBeenCalledWith("warn", "precompact.mark_failed", expect.anything());
+      const observations = new EventsDb(eventsDbPath(cwd, paths));
+      try {
+        expect(observations.getHookObservationSummary("expired-call")).toEqual(expect.arrayContaining([
+          expect.objectContaining({ operation: "summary", status: "completed", count: 1 }),
+        ]));
+      } finally {
+        observations.close();
+      }
+    }, 15_000);
+
+    it("answers 202 without waiting past the margin for a lease the run holds between two calls", async () => {
+      vi.stubEnv("LCM_LEAF_CHUNK_TOKENS", "1000");
+      const cwd = mkdtempSync(join(tmpdir(), "lcm-budget-expired-lease-"));
+      dirs.push(cwd);
+      const transcriptPath = writeBacklog(cwd, "expired-lease");
+      let calls = 0;
+      vi.mocked(createOpenAISummarizer).mockReturnValueOnce(async () => {
+        calls += 1;
+        return `leaf summary ${calls}`;
+      });
+      const holding = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const replaceRange = SummaryStore.prototype.replaceContextRangeWithSummary;
+      let published = 0;
+      const publish = vi.spyOn(SummaryStore.prototype, "replaceContextRangeWithSummary").mockImplementation(
+        async function (this: SummaryStore, ...args: Parameters<SummaryStore["replaceContextRangeWithSummary"]>) {
+          await replaceRange.apply(this, args);
+          // After the first leaf the run keeps the lease, before its next model call yields it.
+          published += 1;
+          if (published === 1) {
+            holding.resolve();
+            await release.promise;
+          }
+        });
+      const log = recordingLog();
+      const { res, replied } = replyRecorder();
+      fakeHandlerTimers();
+      const compacting = createCompactHandler(makeConfig("openai"), paths, undefined, log)(request, res, JSON.stringify({
+        session_id: "expired-lease", cwd, transcript_path: transcriptPath, capture_required: true, reply_budget_ms: 600_000,
+      }));
+      try {
+        await Promise.race([holding.promise, compacting.then(() => { throw new Error("handler ended before its first leaf"); })]);
+        // The mark waits for the lease through the 3 s margin, and no longer.
+        await vi.advanceTimersByTimeAsync(600_000 - 1);
+        expect(res.end).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(res.end).toHaveBeenCalledTimes(1);
+        const reply = await replied;
+        expect(reply.status).toBe(202);
+        expect(reply.body).toMatchObject({ summaryOutcome: { status: "deferred", reason: "budget-expired" } });
+        expect(log.write).toHaveBeenCalledWith("warn", "precompact.mark_failed", expect.objectContaining({
+          session_id: "expired-lease", reason: "lease-timeout",
+        }));
+        expect(justCompacted(cwd, "expired-lease")).toBe(false);
+      } finally {
+        release.resolve();
+        await compacting;
+        publish.mockRestore();
+        vi.useRealTimers();
+        vi.unstubAllEnvs();
+      }
+      expect(res.end).toHaveBeenCalledTimes(1);
+      expect(calls).toBeGreaterThan(1);
+      // The mark queued behind the lease lands once the run yields it for its next call.
+      expect(justCompacted(cwd, "expired-lease")).toBe(true);
+      expect(log.write).toHaveBeenCalledWith("info", "compact.done", expect.objectContaining({ session_id: "expired-lease" }));
+    }, 15_000);
+
+    it("arms at the early Capture of a PreCompact that waited out an incremental run", async () => {
+      vi.stubEnv("LCM_LEAF_CHUNK_TOKENS", "1000");
+      const log = recordingLog();
+      const run = await startIncrementalRun("expired-after-wait", log);
+      const captureTranscript = SessionCapture.prototype.captureTranscript;
+      const earlyCaptured = Promise.withResolvers<void>();
+      const holding = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let captures = 0;
+      const capture = vi.spyOn(SessionCapture.prototype, "captureTranscript").mockImplementation(
+        async function (this: SessionCapture, ...args: Parameters<SessionCapture["captureTranscript"]>) {
+          captures += 1;
+          const attempt = captures;
+          // The second Capture, after the wait, holds the lease the mark needs.
+          if (attempt === 2) {
+            holding.resolve();
+            await release.promise;
+          }
+          const captured = await captureTranscript.apply(this, args);
+          if (attempt === 1) earlyCaptured.resolve();
+          return captured;
+        });
+      const { res, replied } = replyRecorder();
+      fakeHandlerTimers();
+      const precompact = run.handler(request, res, JSON.stringify({
+        session_id: "expired-after-wait", cwd: run.cwd, transcript_path: run.transcriptPath,
+        capture_required: true, reply_budget_ms: 600_000,
+      }));
+      try {
+        await earlyCaptured.promise;
+        run.resume.resolve();
+        await run.incremental;
+        await holding.promise;
+        await vi.advanceTimersByTimeAsync(600_000);
+        expect(res.end).toHaveBeenCalledTimes(1);
+        const reply = await replied;
+        expect(reply.status).toBe(202);
+        expect(reply.body).toMatchObject({
+          captureOutcome: { status: "completed", messages: 1 },
+          summaryOutcome: { status: "deferred", reason: "budget-expired" },
+        });
+      } finally {
+        release.resolve();
+        run.resume.resolve();
+        await run.incremental;
+        await precompact;
+        capture.mockRestore();
+        vi.useRealTimers();
+        vi.unstubAllEnvs();
+      }
+      expect(res.end).toHaveBeenCalledTimes(1);
+      // Back from its Capture past the budget, the main path logs no second deferral.
+      expect(deferrals(log)).toEqual([expect.objectContaining({ reason: "budget-expired" })]);
+    }, 15_000);
+
+    // A PreCompact that waited out an incremental run, past its early Capture and arm: its second
+    // Capture stores `rows` rows the transcript gained meanwhile, and its own summary then keeps
+    // the lease after its first leaf until `finish`.
+    async function precompactAfterIncrementalRun(sessionId: string, rows: number) {
+      const log = recordingLog();
+      const run = await startIncrementalRun(sessionId, log);
+      const captureTranscript = SessionCapture.prototype.captureTranscript;
+      const earlyCaptured = Promise.withResolvers<void>();
+      let captures = 0;
+      const capture = vi.spyOn(SessionCapture.prototype, "captureTranscript").mockImplementation(
+        async function (this: SessionCapture, ...args: Parameters<SessionCapture["captureTranscript"]>) {
+          captures += 1;
+          const attempt = captures;
+          if (attempt === 2) appendFileSync(run.transcriptPath, Array.from({ length: rows }, (_row, index) => JSON.stringify({
+            message: { role: index % 2 ? "assistant" : "user", content: `row ${index} after the wait ${"content for compaction ".repeat(100)}` },
+          }) + "\n").join(""));
+          const captured = await captureTranscript.apply(this, args);
+          if (attempt === 1) earlyCaptured.resolve();
+          return captured;
+        });
+      const holding = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const replaceRange = SummaryStore.prototype.replaceContextRangeWithSummary;
+      let held = false;
+      const publish = vi.spyOn(SummaryStore.prototype, "replaceContextRangeWithSummary").mockImplementation(
+        async function (this: SummaryStore, ...args: Parameters<SummaryStore["replaceContextRangeWithSummary"]>) {
+          await replaceRange.apply(this, args);
+          // Only the PreCompact's own summary publishes after its second Capture.
+          if (captures === 2 && !held) {
+            held = true;
+            holding.resolve();
+            await release.promise;
+          }
+        });
+      const { res, replied } = replyRecorder();
+      fakeHandlerTimers();
+      const precompact = run.handler(request, res, JSON.stringify({
+        session_id: sessionId, cwd: run.cwd, transcript_path: run.transcriptPath,
+        capture_required: true, reply_budget_ms: 600_000,
+      }));
+      await earlyCaptured.promise;
+      run.resume.resolve();
+      await run.incremental;
+      const finish = async () => {
+        release.resolve();
+        await precompact;
+        capture.mockRestore();
+        publish.mockRestore();
+      };
+      return { cwd: run.cwd, log, res, replied, holding: holding.promise, finish };
+    }
+
+    it("re-arms at the second Capture, so the 202 reports what both Captures stored", async () => {
+      vi.stubEnv("LCM_LEAF_CHUNK_TOKENS", "1000");
+      const precompact = await precompactAfterIncrementalRun("expired-rearmed", 4);
+      try {
+        await precompact.holding;
+        // The timer fires 3 s before the budget ends; the mark then waits out the margin for the lease.
+        await vi.advanceTimersByTimeAsync(600_000 - 1);
+        expect(precompact.res.end).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        const reply = await precompact.replied;
+        expect(reply.status).toBe(202);
+        expect(reply.body).toMatchObject({
+          // The early Capture's tail row and the 4 rows the second Capture found.
+          captureOutcome: { status: "completed", messages: 5 },
+          summaryOutcome: { status: "deferred", reason: "budget-expired" },
+        });
+      } finally {
+        await precompact.finish();
+      }
+      expect(precompact.res.end).toHaveBeenCalledTimes(1);
+      expect(deferrals(precompact.log)).toEqual([expect.objectContaining({
+        session_id: "expired-rearmed", reason: "budget-expired", budget_ms: 600_000, elapsed_ms: 600_000,
+      })]);
+    }, 15_000);
+
+    it("leaves the session unmarked when the timer fires after an over-budget 202", async () => {
+      vi.stubEnv("LCM_LEAF_CHUNK_TOKENS", "1000");
+      // The early Capture's estimate fits and arms the timer; with the rows found after the wait it does
+      // not. Summarizing those rows (about 24 leaves) after the release makes this test a slow one.
+      const precompact = await precompactAfterIncrementalRun("over-budget-after-arm", 40);
+      try {
+        const reply = await precompact.replied;
+        expect(reply.status).toBe(202);
+        expect(reply.body).toMatchObject({ summaryOutcome: { status: "deferred", reason: "over-budget" } });
+        await precompact.holding;
+        // Past the timer's instant and the over-budget mark's 30 s, while the summary still runs.
+        await vi.advanceTimersByTimeAsync(600_000);
+      } finally {
+        await precompact.finish();
+      }
+      expect(precompact.res.end).toHaveBeenCalledTimes(1);
+      expect(deferrals(precompact.log)).toEqual([expect.objectContaining({
+        session_id: "over-budget-after-arm", reason: "over-budget", estimated_calls: expect.any(Number),
+      })]);
+      expect(precompact.log.write).not.toHaveBeenCalledWith("warn", "precompact.mark_failed", expect.anything());
+      // Read on the handler's clock, still faked: a restore this late is an ordinary session start.
+      expect(justCompacted(precompact.cwd, "over-budget-after-arm")).toBe(false);
+    }, 30_000);
+
+    it("does not mark the session again when its summary ends after a budget-expired 202", async () => {
+      const cwd = mkdtempSync(join(tmpdir(), "lcm-budget-expired-once-"));
+      dirs.push(cwd);
+      const transcriptPath = writeBacklog(cwd, "expired-once");
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      vi.mocked(createOpenAISummarizer).mockReturnValueOnce(async () => {
+        entered.resolve();
+        await resume.promise;
+        return "summary finished long after the reply";
+      });
+      const { res, replied } = replyRecorder();
+      fakeHandlerTimers();
+      const compacting = createCompactHandler(makeConfig("openai"), paths)(request, res, JSON.stringify({
+        session_id: "expired-once", cwd, transcript_path: transcriptPath, capture_required: true, reply_budget_ms: 600_000,
+      }));
+      try {
+        await Promise.race([entered.promise, compacting.then(() => { throw new Error("handler ended before its model call"); })]);
+        await vi.advanceTimersByTimeAsync(600_000 - 3_000);
+        expect((await replied).status).toBe(202);
+        expect(justCompacted(cwd, "expired-once")).toBe(true);
+        // The summary outlives the timer's mark, so any mark left after it ends is the run's own.
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(justCompacted(cwd, "expired-once")).toBe(false);
+      } finally {
+        resume.resolve();
+        await compacting;
+      }
+      expect(await readSummaryCount(cwd, "expired-once")).toBeGreaterThan(0);
+      // Read on the handler's clock, still faked: a restore this late is an ordinary session start.
+      expect(justCompacted(cwd, "expired-once")).toBe(false);
+    }, 15_000);
+
+    it("counts the budget from the request's start, not from the end of Capture", async () => {
+      const cwd = mkdtempSync(join(tmpdir(), "lcm-budget-from-start-"));
+      dirs.push(cwd);
+      const transcriptPath = writeBacklog(cwd, "from-start");
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      vi.mocked(createOpenAISummarizer).mockReturnValueOnce(async () => {
+        entered.resolve();
+        await resume.promise;
+        return "summary of a slowly captured backlog";
+      });
+      const captureTranscript = SessionCapture.prototype.captureTranscript;
+      const capture = vi.spyOn(SessionCapture.prototype, "captureTranscript").mockImplementation(
+        async function (this: SessionCapture, ...args: Parameters<SessionCapture["captureTranscript"]>) {
+          // A long transcript: Capture spends 20 s of the budget before the timer is armed.
+          vi.setSystemTime(Date.now() + 20_000);
+          return captureTranscript.apply(this, args);
+        });
+      const log = recordingLog();
+      const { res, replied } = replyRecorder();
+      fakeHandlerTimers();
+      const compacting = createCompactHandler(makeConfig("openai"), paths, undefined, log)(request, res, JSON.stringify({
+        session_id: "from-start", cwd, transcript_path: transcriptPath, capture_required: true, reply_budget_ms: 600_000,
+      }));
+      try {
+        await Promise.race([entered.promise, compacting.then(() => { throw new Error("handler ended before its model call"); })]);
+        await vi.advanceTimersByTimeAsync(600_000 - 3_000 - 20_000 - 1);
+        expect(res.end).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(res.end).toHaveBeenCalledTimes(1);
+        expect((await replied).status).toBe(202);
+      } finally {
+        resume.resolve();
+        await compacting;
+        capture.mockRestore();
+      }
+      expect(deferrals(log)).toEqual([expect.objectContaining({
+        session_id: "from-start", reason: "budget-expired", elapsed_ms: 600_000 - 3_000,
+      })]);
+    }, 15_000);
+
+    it("clears the timer once an in-budget summary has answered 200", async () => {
+      const cwd = mkdtempSync(join(tmpdir(), "lcm-budget-in-time-"));
+      dirs.push(cwd);
+      const transcriptPath = writeBacklog(cwd, "in-time");
+      vi.mocked(createOpenAISummarizer).mockReturnValueOnce(async () => "summary within the budget");
+      const log = recordingLog();
+      const { res, replied } = replyRecorder();
+      fakeHandlerTimers();
+      try {
+        await createCompactHandler(makeConfig("openai"), paths, undefined, log)(request, res, JSON.stringify({
+          session_id: "in-time", cwd, transcript_path: transcriptPath, capture_required: true, reply_budget_ms: 600_000,
+        }));
+        expect((await replied).status).toBe(200);
+        expect(vi.getTimerCount()).toBe(0);
+        await vi.advanceTimersByTimeAsync(600_000);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(res.end).toHaveBeenCalledTimes(1);
+      expect(log.write).not.toHaveBeenCalledWith("info", "precompact.deferred", expect.anything());
+    });
+
+    it("leaves a request without reply_budget_ms waiting for its summary", async () => {
+      const cwd = mkdtempSync(join(tmpdir(), "lcm-budget-none-"));
+      dirs.push(cwd);
+      const transcriptPath = writeBacklog(cwd, "no-budget");
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      vi.mocked(createOpenAISummarizer).mockReturnValueOnce(async () => {
+        entered.resolve();
+        await resume.promise;
+        return "summary without a budget";
+      });
+      const { res, replied } = replyRecorder();
+      fakeHandlerTimers();
+      const compacting = createCompactHandler(makeConfig("openai"), paths)(request, res, JSON.stringify({
+        session_id: "no-budget", cwd, transcript_path: transcriptPath, capture_required: true,
+      }));
+      try {
+        await Promise.race([entered.promise, compacting.then(() => { throw new Error("handler ended before its model call"); })]);
+        await vi.advanceTimersByTimeAsync(30 * 60_000);
+        expect(res.end).not.toHaveBeenCalled();
+      } finally {
+        resume.resolve();
+        await compacting;
+        vi.useRealTimers();
+      }
+      const reply = await replied;
+      expect(reply.status).toBe(200);
+      expect(reply.body.summaryOutcome).toMatchObject({ status: "completed" });
+    }, 15_000);
+  });
+
+  it("backs the live leaf trigger off a session whose unforced run failed", async () => {
+    vi.stubEnv("LCM_LEAF_CHUNK_TOKENS", "1000");
+    try {
+      const cwd = mkdtempSync(join(tmpdir(), "lcm-live-failing-"));
+      dirs.push(cwd);
+      const failing = async () => { throw new Error("summarizer unavailable"); };
+      const config = makeConfig("openai");
+      config.compaction.liveLeafTrigger = true;
+      for (const [sessionId, force] of [["live-failing", false], ["forced-failing", true]] as const) {
+        const transcriptPath = writeBacklog(cwd, sessionId);
+        vi.mocked(createOpenAISummarizer).mockReturnValueOnce(failing);
+        const { res, replied } = replyRecorder();
+        await createCompactHandler(config, paths)({} as any, res, JSON.stringify({ session_id: sessionId, cwd, transcript_path: transcriptPath, force }));
+        expect((await replied).status).toBe(500);
+      }
+      // A failed forced run is not the trigger's, and does not hold the trigger back.
+      expect(liveCompactionAllowed(cwd, "forced-failing")).toBe(true);
+      expect(liveCompactionAllowed(cwd, "live-failing")).toBe(false);
+
+      const transcriptPath = join(cwd, "live-failing.jsonl");
+      const ingest = async () => {
+        appendFileSync(transcriptPath, Array.from({ length: 10 }, (_, index) => JSON.stringify({
+          message: { role: index % 2 ? "assistant" : "user", content: `more ${index} ${"content for compaction ".repeat(100)}` },
+        })).join("\n") + "\n");
+        const requestCompaction = vi.fn();
+        await createIngestHandler(config, paths, undefined, undefined, requestCompaction)({} as any, mockRes().res, JSON.stringify({
+          session_id: "live-failing", cwd, transcript_path: transcriptPath,
+        }));
+        return requestCompaction.mock.calls.length;
+      };
+      expect(await ingest()).toBe(0);
+      expect(liveCompactionAllowed(cwd, "live-failing", Date.now() + LIVE_COMPACTION_RETRY_MS)).toBe(true);
+      expect(await ingest()).toBe(1);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }, 15_000);
+
+  it("leaves the live leaf trigger on for a session whose unforced run stopped on a changed source", async () => {
+    vi.stubEnv("LCM_LEAF_CHUNK_TOKENS", "1000");
+    try {
+      const cwd = mkdtempSync(join(tmpdir(), "lcm-live-changed-"));
+      dirs.push(cwd);
+      const transcriptPath = writeBacklog(cwd, "live-changed");
+      const entered = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      vi.mocked(createOpenAISummarizer).mockReturnValueOnce(async () => {
+        entered.resolve();
+        await resume.promise;
+        return "summary";
+      });
+      const config = makeConfig("openai");
+      config.compaction.liveLeafTrigger = true;
+      const events: string[] = [];
+      const log = { ...noopDaemonLog, write: (_level: string, event: string) => { events.push(event); } };
+      const { res, replied } = replyRecorder();
+      const compacting = createCompactHandler(config, paths, undefined, log)({} as any, res, JSON.stringify({
+        session_id: "live-changed", cwd, transcript_path: transcriptPath, force: false,
+      }));
+      try {
+        await entered.promise;
+        // A writer that skips the session guard clears the conversation while the model runs.
+        await withProjectMutation(projectId(cwd), async () => {
+          const db = new DatabaseSync(projectDbPath(cwd, paths));
+          try {
+            const { conversation_id } = db.prepare("SELECT conversation_id FROM conversations WHERE session_id = 'live-changed'").get() as { conversation_id: number };
+            db.exec("BEGIN IMMEDIATE");
+            clearConversationForRebuild(db, conversation_id, "live-changed");
+            db.exec("COMMIT");
+          } finally { db.close(); }
+        });
+      } finally {
+        resume.resolve();
+        await compacting;
+      }
+      const reply = await replied;
+      expect(reply.status).toBe(200);
+      expect(reply.body).toMatchObject({ replayOutcome: "skipped", reason: "source-changed" });
+      expect(events).toContain("compact.source_changed");
+      expect(events).not.toContain("compact.failed");
+      // A changed source is no failing summarizer: the next ingest may trigger the session again.
+      expect(liveCompactionAllowed(cwd, "live-changed")).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }, 15_000);
+
+  it("logs each summarizer call's timing", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "lcm-call-timing-"));
+    dirs.push(cwd);
+    const transcriptPath = writeBacklog(cwd, "call-timing");
+    vi.mocked(createOpenAISummarizer).mockReturnValueOnce(async (_text, _aggressive, ctx) => {
+      ctx?.onCallTiming?.({ provider: "claude-process", model: "haiku", outcome: "ok", wallMs: 9100, durationMs: 8800,
+        durationApiMs: 4900, inputTokens: 21000, outputTokens: 900, thinkingTokens: 0 });
+      return "summary with a timed call";
+    });
+    const log = { write: vi.fn() };
+    const { res, replied } = replyRecorder();
+    await createCompactHandler(makeConfig("openai"), paths, undefined, log as any)({} as any, res, JSON.stringify({
+      session_id: "call-timing", cwd, transcript_path: transcriptPath,
+    }));
+    expect((await replied).status).toBe(200);
+    expect(log.write).toHaveBeenCalledWith("info", "summarizer.call", expect.objectContaining({
+      session_id: "call-timing", outcome: "ok", wall_ms: 9100, duration_ms: 8800, duration_api_ms: 4900,
+      input_tokens: 21000, output_tokens: 900, thinking_tokens: 0,
+    }));
   });
 });
