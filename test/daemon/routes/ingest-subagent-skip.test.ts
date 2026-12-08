@@ -14,6 +14,7 @@ import { createDaemon, type DaemonInstance } from "../../../src/daemon/server.js
 import { rememberSubagentGuard, subagentGuardFingerprint } from "../../../src/daemon/subagent-guard-failures.js";
 import { lcmHome } from "../../../src/lcm-home.js";
 import { createLcmPaths } from "../../../src/lcm-paths.js";
+import { stubUserHome } from "../../helpers/user-home.js";
 
 const paths = createLcmPaths(lcmHome());
 const tempDirs: string[] = [];
@@ -61,9 +62,7 @@ describe("POST /ingest skips a subagent transcript whose capture would be a no-o
     tempDirs.push(home);
     cwd = realpathSync(mkdtempSync(join(tmpdir(), "lossless-subagent-skip-cwd-")));
     tempDirs.push(cwd);
-    vi.stubEnv("HOME", home);
-    // os.homedir() reads USERPROFILE on Windows: without it the transcripts would land in the real ~/.claude.
-    vi.stubEnv("USERPROFILE", home);
+    stubUserHome(home);
     const sessionId = "parent-session";
     const parentTranscriptPath = claudeTranscriptPath(cwd, sessionId);
     if (!parentTranscriptPath) throw new Error("no transcript path for the parent session");
