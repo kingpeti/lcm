@@ -339,9 +339,16 @@ npx tsx scripts/bench-compare.mts base-1.json change.json     # --json for a scr
 
 Rehearse on a copy. `lcm bench run` opens every project database read-write and runs the
 migrations on it, so a run against the live home can backfill the daemon's own stores. Copy the
-lcm home's `projects/` directory and `bench-corpora.json` while nothing writes to them, and point
-`LCM_HOME` at the copy. Build the question sets once, before the baseline: a rebuild reuses ids for
+lcm home's `projects/` and `languages/` directories, `config.json` and `bench-corpora.json` while
+nothing writes to them, and point `LCM_HOME` at the copy: search reads its language packs and
+settings from there. Build the question sets once, before the baseline: a rebuild reuses ids for
 new questions. `run` refuses a file that already exists, so a baseline is never overwritten.
+
+The migrations a run makes also index messages missing from a store's full-text index (captured
+on a runtime without FTS5, or left by an index being rebuilt), 500 per store per run, so until
+that backfill completes each run searches a larger index than the one before and the null check
+can fail. `LCM_HOME=<copy> lcm verify --all` warns F1 while messages are missing; repeat runs
+until it passes before taking the baseline.
 
 For each corpus and pooled, the comparison prints the questions gained and lost (and their ids),
 ties, the exact two-sided sign-test p over the questions that moved, the change in empty-result
