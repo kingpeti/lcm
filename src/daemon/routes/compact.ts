@@ -951,7 +951,9 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
           const engine = new CompactionEngine(
             conversationStore,
             summaryStore,
-            { ...compactEngineConfig({ scrubber, language }), signal: controller.signal, onAnswerDiscarded: () => { keptAnswers.pop(); } },
+            { ...compactEngineConfig({ scrubber, language }), signal: controller.signal, onAnswerDiscarded: () => { keptAnswers.pop(); },
+              // Counted as passes start, so a run that fails after publishing some still reports them.
+              onPassStarted: (kind) => { budgetRun[kind === "leaf" ? "leaf_calls" : "condensed_calls"] += 1; } },
           );
 
           const compactResult = await engine.compact({
@@ -961,8 +963,6 @@ export function createCompactHandler(config: DaemonConfig, paths: LcmPaths, jobs
             force,
             previousSummaryContent: validatedPreviousSummary,
           });
-          budgetRun.leaf_calls = compactResult.leafPasses;
-          budgetRun.condensed_calls = compactResult.condensedPasses;
           if (compactResult.sourceChanged) {
             log.write("info", "compact.source_changed", { cwd, session_id, summaries: compactResult.createdSummaryIds?.length ?? 0 });
             // An excluded session's context is never rendered, whatever the run published first.
