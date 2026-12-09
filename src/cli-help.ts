@@ -147,7 +147,7 @@ const HELP: Record<string, CommandHelp> = {
       ["lcm backup", "Back up the current project"],
       ["lcm backup --all --out /mnt/external/lcm-backup", "Back up everything to another disk"],
     ],
-    notes: "Each database is its own consistent snapshot; --all does not capture one point in time across databases. The copy mirrors the lcm home's layout, is integrity-checked, and manifest.json (sizes, source paths, row counts) is written last, only when every database succeeded. Exit 0: complete; 1: refused before writing (directory exists, not enough free space, a copy's path over 251 characters on Windows, nothing to back up, or --all with --project); 2: some databases failed and no manifest was written. A backup on the same disk is a rollback copy, not disaster recovery. There is no restore command or retention: restore by hand with the daemon held offline (see docs/configuration.md).",
+    notes: "Each database is its own consistent snapshot; --all does not capture one point in time across databases. The copy mirrors the lcm home's layout, is integrity-checked, and manifest.json (sizes, source paths, row counts) is written last, only when every database succeeded. Exit 0: complete; 1: refused before writing (directory exists, not enough free space, a copy's path over 251 characters on Windows, nothing to back up, or --all with --project); 2: some databases failed, or the manifest could not be written, and no manifest was written. A backup on the same disk is a rollback copy, not disaster recovery. There is no restore command or retention: restore by hand with the daemon held offline (see docs/configuration.md).",
   },
 
   search: {
@@ -399,7 +399,7 @@ const HELP: Record<string, CommandHelp> = {
       ["lcm sensitive purge --all --yes", "IRREVERSIBLY delete all stored memory and patterns for ALL projects"],
       ["lcm sensitive scan --all --json", "Find rows stored before a pattern existed, in every project, without printing their text"],
     ],
-    notes: "Built-in patterns cover common secrets (API keys, tokens, passwords). Project patterns are stored in ~/.lossless-claude/projects/<id>/sensitive-patterns.txt; global patterns are stored in config.json. The 'purge' subcommand deletes the entire project data directory (including stored memory) and cannot be undone. 'scan' never writes a database: drift rows are ones the active patterns would change (in a column scrubbed on write, the row was stored under other patterns or a pattern does not settle in one pass); residual rows would change again on a second pass. Exit codes: 0 no residual rows, 1 residual rows found, 2 bad arguments, an invalid config, or a store that could not be scanned.",
+    notes: "Built-in patterns cover common secrets (API keys, tokens, passwords). Project patterns are stored in ~/.lossless-claude/projects/<id>/sensitive-patterns.txt; global patterns are stored in config.json. The 'purge' subcommand deletes the entire project data directory (including stored memory) and cannot be undone. 'scan' never writes a database: drift rows are ones the active patterns would change (in a column scrubbed on write, the row was stored under other patterns or a pattern does not settle in one pass); residual rows would change again on a second pass. Exit codes: 0 no residual rows, 1 residual rows found, 2 bad arguments, an invalid config, a store that could not be scanned, or --all finding no store.",
   },
 
   export: {

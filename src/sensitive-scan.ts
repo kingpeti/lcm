@@ -67,7 +67,7 @@ export type SensitiveScanReport = {
   totals: { rows: number; drift: number; scrubbedOnWriteDrift: number; residual: number };
 };
 
-/** `lcm sensitive scan [--all] [--json]`: exit 1 only for residual rows, 2 when a store was not scanned. */
+/** `lcm sensitive scan [--all] [--json]`: exit 1 only for residual rows, 2 when a store was not scanned or `--all` found none. */
 export async function sensitiveScan(
   args: string[],
   cwd: string,
@@ -83,9 +83,16 @@ export async function sensitiveScan(
   } catch (error) {
     return { exitCode: 2, stdout: `Error: ${error instanceof Error ? error.message : String(error)}\n` };
   }
-  const storeDirs = args.includes("--all")
-    ? allStoreDirs(paths)
-    : [projectDir(cwd, paths)].filter((dir) => existsSync(join(dir, "db.sqlite")));
+  let storeDirs: string[];
+  try {
+    storeDirs = args.includes("--all")
+      ? allStoreDirs(paths)
+      : [projectDir(cwd, paths)].filter((dir) => existsSync(join(dir, "db.sqlite")));
+    // A mistyped LCM_HOME must not pass a gate without scanning anything, as in `lcm verify --all`.
+    if (args.includes("--all") && storeDirs.length === 0) throw new Error(`no lcm stores under ${paths.projectsDir}`);
+  } catch (error) {
+    return { exitCode: 2, stdout: `Error: ${error instanceof Error ? error.message : String(error)}\n` };
+  }
 
   const report: SensitiveScanReport = {
     stores: [], errors: [], totals: { rows: 0, drift: 0, scrubbedOnWriteDrift: 0, residual: 0 },

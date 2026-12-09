@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { exit, stdout } from "node:process";
+import { stdout } from "node:process";
 import type { Command } from "commander";
 import { lcmHome } from "../lcm-home.js";
 import { createLcmPaths } from "../lcm-paths.js";
@@ -31,6 +31,7 @@ export function registerBackupCommand(program: Command): void {
       }
       stdout.write(opts.json ? JSON.stringify(result, null, 2) + "\n" : formatBackupResult(result));
       // fail() exits 1 for a refusal; 2 tells a script that copies may exist but the backup is incomplete.
-      exit(result.failures.length > 0 ? 2 : 0);
+      // exitCode rather than exit(): a large result written to a pipe is flushed first.
+      process.exitCode = result.failures.length > 0 ? 2 : 0;
     });
 }

@@ -5,6 +5,8 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdir
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { Command } from "commander";
+import { registerBackupCommand } from "../src/cli/backup.js";
 import { backupStores } from "../src/store-backup.js";
 import { createLcmPaths, type LcmPaths } from "../src/lcm-paths.js";
 import { projectDbPath } from "../src/daemon/project.js";
@@ -13,6 +15,7 @@ import { eventsDbPath } from "../src/db/events-path.js";
 import { checkStaleProjectStores } from "../src/doctor/store-hygiene.js";
 
 const freeSpace = vi.hoisted(() => ({ bytes: undefined as number | undefined }));
+const manifestWrite = vi.hoisted(() => ({ fails: false }));
 vi.mock("node:fs", async (original) => {
   const actual = await original<typeof import("node:fs")>();
   return {
@@ -20,6 +23,10 @@ vi.mock("node:fs", async (original) => {
     statfsSync: (...args: Parameters<typeof actual.statfsSync>) => {
       const stats = actual.statfsSync(...args);
       return freeSpace.bytes === undefined ? stats : { ...stats, bavail: freeSpace.bytes, bsize: 1 };
+    },
+    writeFileSync: (...args: Parameters<typeof actual.writeFileSync>) => {
+      if (manifestWrite.fails && String(args[0]).endsWith("manifest.json.tmp")) throw new Error("ENOSPC: no space left on device, write");
+      return actual.writeFileSync(...args);
     },
   };
 });
@@ -55,7 +62,10 @@ beforeEach(() => {
 });
 afterEach(() => {
   freeSpace.bytes = undefined;
+  manifestWrite.fails = false;
   damagedCopy.path = undefined;
+  vi.restoreAllMocks();
+  process.exitCode = undefined;
   Object.defineProperty(process, "platform", { value: platform, writable: true });
   vi.unstubAllEnvs();
   for (const db of open) db.close();
@@ -187,6 +197,17 @@ describe("lcm backup", () => {
     expect(readdirSync(result.outDir).filter((name) => name.startsWith("manifest"))).toEqual([]);
   });
 
+  it("reports the copies as an incomplete backup when the manifest cannot be written", () => {
+    database(projectDbPath(cwd, paths), ["committed"]);
+    manifestWrite.fails = true;
+
+    const result = backupStores(paths, { scope: { cwd } });
+
+    expect(result.manifest).toBeNull();
+    expect(result.copies.map((copy) => copy.source)).toEqual([projectDbPath(cwd, paths)]);
+    expect(result.failures).toEqual([{ path: "manifest.json", source: join(result.outDir, "manifest.json"), error: expect.stringContaining("ENOSPC") }]);
+  });
+
   it("leaves the source database, its write-ahead log and the store hygiene report unchanged", async () => {
     // A stopped daemon leaves committed rows in the write-ahead log and no connection open, so a
     // writable backup connection would close last and checkpoint them into db.sqlite.
@@ -223,5 +244,22 @@ describe("lcm backup", () => {
     mkdirSync(paths.eventsDir, { recursive: true });
     writeFileSync(eventsDbPath(cwd, paths), "not a database, but long enough to have a header ".repeat(4));
     expect(run("--project", cwd).status).toBe(2);
+  });
+
+  it("sets the exit code instead of exiting, so a --json result written to a pipe is flushed first", async () => {
+    database(projectDbPath(cwd, paths), ["committed"]);
+    mkdirSync(paths.eventsDir, { recursive: true });
+    writeFileSync(eventsDbPath(cwd, paths), "not a database, but long enough to have a header ".repeat(4));
+    vi.stubEnv("LCM_HOME", paths.home);
+    const exit = vi.spyOn(process, "exit").mockImplementation(() => { throw new Error("process.exit called"); });
+    const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const program = new Command();
+    registerBackupCommand(program);
+
+    await program.parseAsync(["backup", "--project", cwd, "--json"], { from: "user" });
+
+    expect(exit).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(2);
+    expect(JSON.parse(String(write.mock.calls[0][0]))).toMatchObject({ manifest: null, failures: [{ source: eventsDbPath(cwd, paths) }] });
   });
 });
