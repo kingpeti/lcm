@@ -427,9 +427,10 @@ tables a store lacks reports `skipped: schema lacks …`. T1 counts vanished and
 transcripts without warning: capture re-reads a replaced transcript from the start, and
 a vanished one has nothing left to read.
 
-The warn checks cover states that lose no stored data. F1 finds messages captured while
-the daemon ran on a runtime without FTS5: they stay out of search, because migration
-later creates `messages_fts` without indexing existing rows. C3 orphans are unreachable
+The warn checks cover states that lose no stored data. F1 finds messages missing from
+`messages_fts`, such as ones captured while the daemon ran on a runtime without FTS5: they
+stay out of full-text search until the migration's backfill indexes them, 500 per store
+open (a damaged index, which S1 reports, stops the backfill). C3 orphans are unreachable
 from context but kept, as `lcm doctor` reports them. D3 stays a warning because the
 legacy depth backfill (`backfillSummaryDepths`) assigns depths to existing rows.
 

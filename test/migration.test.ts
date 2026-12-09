@@ -1,10 +1,10 @@
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { closeLcmConnection, getLcmConnection } from "../src/db/connection.js";
-import { runLcmMigrations } from "../src/db/migration.js";
+import { reopenMessagesFtsBackfill, runLcmMigrations } from "../src/db/migration.js";
 import { ConversationStore } from "../src/store/conversation-store.js";
 
 const tempDirs: string[] = [];
@@ -920,11 +920,12 @@ describe("conversation boundary column", () => {
 });
 
 describe("messages_fts backfill", () => {
-  function openStore(): { db: DatabaseSync; migrate: (fts5Available?: boolean) => void } {
+  function openStore(): { db: DatabaseSync; path: string; migrate: (fts5Available?: boolean) => void } {
     const tempDir = mkdtempSync(join(tmpdir(), "lossless-claude-messages-fts-"));
     tempDirs.push(tempDir);
-    const db = getLcmConnection(join(tempDir, "store.db"));
-    return { db, migrate: (fts5Available) => runLcmMigrations(db, { fts5Available, claudeProjectsDir: tempDir }) };
+    const path = join(tempDir, "store.db");
+    const db = getLcmConnection(path);
+    return { db, path, migrate: (fts5Available) => runLcmMigrations(db, { fts5Available, claudeProjectsDir: tempDir }) };
   }
 
   // Raw inserts leave messages_fts untouched, as capture does on a runtime without FTS5.
@@ -1003,6 +1004,46 @@ describe("messages_fts backfill", () => {
     migrate();
 
     expect(indexedIds(db)).toEqual([indexed.messageId, unindexed.messageId]);
+  });
+
+  it("does not mark itself complete over a message another connection stored unindexed meanwhile", () => {
+    const { db, migrate } = openStore();
+    migrate(false);
+    const [first] = addMessages(db, ["alpha"]);
+    // Between this run's scan and its cursor write, another connection captures a message, fails
+    // to index it and reopens the backfill.
+    const prepare = db.prepare.bind(db);
+    let concurrent: number | undefined;
+    db.prepare = (sql: string) => {
+      if (concurrent === undefined && sql.includes("INSERT OR REPLACE INTO messages_fts_backfill")) {
+        [concurrent] = addMessages(db, ["walrus"]);
+        reopenMessagesFtsBackfill(db, concurrent);
+      }
+      return prepare(sql);
+    };
+
+    migrate();
+    migrate();
+
+    expect(indexedIds(db)).toEqual([first, concurrent]);
+  });
+
+  it("leaves a damaged index to lcm verify instead of failing every migration", () => {
+    const { db, path, migrate } = openStore();
+    migrate();
+    const [indexed] = addMessages(db, ["alpha", "bravo"]);
+    db.prepare("INSERT INTO messages_fts(rowid, content) VALUES (?, 'alpha')").run(indexed);
+    db.exec("UPDATE messages_fts_backfill SET completed_at = NULL; DROP TABLE summaries_fts");
+    closeLcmConnection(path);
+    // The connection lcm opens refuses writes to FTS5's shadow tables.
+    const raw = new DatabaseSync(path, { defensive: false });
+    raw.exec("UPDATE messages_fts_data SET block = x'ffffffff'");
+    raw.close();
+    const reopened = getLcmConnection(path);
+
+    expect(() => runLcmMigrations(reopened, { claudeProjectsDir: dirname(path) })).not.toThrow();
+    // The migrations after the backfill still ran.
+    expect(reopened.prepare("SELECT name FROM sqlite_master WHERE name = 'summaries_fts'").get()).toEqual({ name: "summaries_fts" });
   });
 
   it("rebuilds a legacy external-content index from the first message after an earlier backfill completed", () => {
