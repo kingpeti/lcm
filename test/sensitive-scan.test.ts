@@ -3,8 +3,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { Command } from "commander";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { registerSensitiveCommand } from "../src/cli/sensitive.js";
 import { openStandaloneLcmConnection } from "../src/db/connection.js";
 import { runLcmMigrations } from "../src/db/migration.js";
 import { projectDir } from "../src/daemon/project.js";
@@ -227,5 +229,50 @@ describe("lcm sensitive scan", () => {
     const result = await handleSensitive(["scan", "--apply"], cwd, paths);
     expect(result.exitCode).toBe(2);
     expect(result.stdout).toContain("Usage: lcm sensitive scan");
+  });
+
+  it("exits 2 when --all finds no store, so a mistyped LCM_HOME cannot pass a gate", async () => {
+    const { paths, cwd } = makeHome();
+
+    const result = await handleSensitive(["scan", "--all"], cwd, paths);
+
+    expect(result.exitCode).toBe(2);
+    expect(result.stdout).toBe(`Error: no lcm stores under ${paths.projectsDir}\n`);
+  });
+
+  it("exits 2, not the 1 of residual rows, when the projects directory cannot be listed", async () => {
+    const { paths, cwd } = makeHome();
+    mkdirSync(dirname(paths.projectsDir), { recursive: true });
+    writeFileSync(paths.projectsDir, "a file where the directory belongs");
+
+    const result = await handleSensitive(["scan", "--all"], cwd, paths);
+
+    expect(result.exitCode).toBe(2);
+    expect(result.stdout).toMatch(/^Error: ENOTDIR/);
+  });
+});
+
+describe("lcm sensitive command", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    process.exitCode = undefined;
+  });
+
+  it("sets the exit code instead of exiting, so a report written to a pipe is flushed first", async () => {
+    const { paths } = makeHome();
+    migratedStore(join(paths.projectsDir, "a-store"), (db) => addMessage(db, addConversation(db, "s1"), 0, "ZZ[REDACTED]"));
+    writeFileSync(join(paths.projectsDir, "a-store", "sensitive-patterns.txt"), PROJECT_PATTERNS.join("\n") + "\n");
+    vi.stubEnv("LCM_HOME", paths.home);
+    const exit = vi.spyOn(process, "exit").mockImplementation(() => { throw new Error("process.exit called"); });
+    const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const program = new Command();
+    registerSensitiveCommand(program);
+
+    await program.parseAsync(["sensitive", "scan", "--all", "--json"], { from: "user" });
+
+    expect(exit).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+    expect(JSON.parse(String(write.mock.calls[0][0]))).toMatchObject({ totals: { residual: 1 } });
   });
 });

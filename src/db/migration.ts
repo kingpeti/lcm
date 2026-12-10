@@ -834,8 +834,13 @@ function backfillMessagesFts(db: DatabaseSync, recreated: boolean): void {
       FROM messages m WHERE m.message_id BETWEEN ? AND ?
         AND NOT EXISTS (SELECT 1 FROM messages_fts WHERE rowid = m.message_id)`).run(missing[0].id, lastId);
   }
+  // The cursor stops before the first message still unindexed, found by this statement itself:
+  // a capture that reopened the backfill after the SELECT above is not overwritten as complete.
   db.prepare(`INSERT OR REPLACE INTO messages_fts_backfill (id, after_message_id, completed_at)
-    VALUES (1, ?, CASE WHEN ? THEN datetime('now') END)`).run(lastId, missing.length < MESSAGES_FTS_BACKFILL_BATCH ? 1 : 0);
+    SELECT 1, COALESCE(next_id - 1, ?), CASE WHEN next_id IS NULL THEN datetime('now') END
+    FROM (SELECT (SELECT m.message_id FROM messages m WHERE m.message_id > ?
+      AND NOT EXISTS (SELECT 1 FROM messages_fts WHERE rowid = m.message_id)
+      ORDER BY m.message_id LIMIT 1) AS next_id)`).run(lastId, afterId);
 }
 
 /** Have the next FTS5 migration index a message that capture stored without its full-text row. */
@@ -1277,7 +1282,12 @@ function runLcmMigrationsInner(db: DatabaseSync, options?: LcmMigrationOptions):
       );
     `);
   }
-  backfillMessagesFts(db, recreateMessagesFts);
+  try {
+    backfillMessagesFts(db, recreateMessagesFts);
+  } catch {
+    // Full-text indexing is optional, as in capture: a damaged messages_fts must not fail every
+    // migration and with it ingest. `lcm verify` reports the index (S1) and the unindexed rows (F1).
+  }
 
   const summariesFtsInfo = db
     .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='summaries_fts'")

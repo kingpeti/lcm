@@ -117,7 +117,7 @@ Each row then falls into one of two classes:
 
 Counts are reported per column and per rule, with a row counted once per rule. Gitleaks rules are named by id. Native patterns are named by their 1-based position among the `[native]` lines of `lcm sensitive list`, and global and project patterns by their position in their own section, since a user pattern can hold a literal secret. The text report gives counts; with `--json` it also lists row ids. Neither prints stored text.
 
-The scan opens each database read-only and never migrates it: a column an older database lacks is reported as absent. It reads in pages of 500 rows, so a store the daemon is writing to is not read at one point in time. Without `--all` it scans the store of the current directory's project, and a directory with no store scans nothing. Exit codes: `0` no residual rows (drift alone is not a failure), `1` residual rows found, `2` bad arguments, an invalid config, or a store that could not be scanned.
+The scan opens each database read-only and never migrates it: a column an older database lacks is reported as absent. It reads in pages of 500 rows, so a store the daemon is writing to is not read at one point in time. Without `--all` it scans the store of the current directory's project, and a directory with no store scans nothing. Exit codes: `0` no residual rows (drift alone is not a failure), `1` residual rows found, `2` bad arguments, an invalid config, a store that could not be scanned, or `--all` finding no store.
 
 The scan never writes a database, though SQLite may create a store's `-wal` and `-shm` files when it opens one. Rewriting drifted rows in place is a separate, later change; until then `lcm sensitive purge` is the only way to remove them.
 

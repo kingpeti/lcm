@@ -61,8 +61,13 @@ export function backupStores(paths: LcmPaths, options: { scope: StoreScope; out?
 
   // Written last and renamed into place, so a manifest exists only for a complete backup.
   const manifest = join(outDir, "manifest.json");
-  writeFileSync(`${manifest}.tmp`, JSON.stringify({ createdAt: now.toISOString(), lcmHome: paths.home, scope: options.scope, databases: copies }, null, 2) + "\n", { flag: "wx" });
-  renameSync(`${manifest}.tmp`, manifest);
+  try {
+    writeFileSync(`${manifest}.tmp`, JSON.stringify({ createdAt: now.toISOString(), lcmHome: paths.home, scope: options.scope, databases: copies }, null, 2) + "\n", { flag: "wx" });
+    renameSync(`${manifest}.tmp`, manifest);
+  } catch (error) {
+    // The copies are written: report them as an incomplete backup, not as a refusal.
+    return { outDir, manifest: null, copies, failures: [{ path: "manifest.json", source: manifest, error: error instanceof Error ? error.message : String(error) }] };
+  }
   return { outDir, manifest, copies, failures };
 }
 
@@ -123,9 +128,9 @@ function preflight(sources: StoreDatabase[], outDir: string): void {
   }
 }
 
-/** Where SQLite puts temporary files: GetTempPathW on Windows, as os.tmpdir(); its own search order elsewhere. */
+/** Where SQLite puts temporary files: GetTempPathW's order on Windows (TMP before TEMP, unlike os.tmpdir()); its own search order elsewhere. */
 function sqliteTempDir(): string {
-  if (process.platform === "win32") return tmpdir();
+  if (process.platform === "win32") return [process.env.TMP, process.env.TEMP, process.env.USERPROFILE].find(Boolean) ?? tmpdir();
   return [process.env.SQLITE_TMPDIR, process.env.TMPDIR, "/var/tmp", "/usr/tmp", "/tmp"]
     .find((dir) => dir !== undefined && dir !== "" && existsSync(dir)) ?? ".";
 }

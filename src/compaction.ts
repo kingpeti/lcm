@@ -23,9 +23,9 @@ export interface CompactionResult {
   createdSummaryIds?: string[];
   /** Whether condensation was performed */
   condensed: boolean;
-  /** Leaf passes this run made. */
+  /** Leaf passes this run made, a pass discarded because its source changed included. */
   leafPasses: number;
-  /** Condensed passes this run made. */
+  /** Condensed passes this run made, a pass discarded because its source changed included. */
   condensedPasses: number;
   /** Escalation level used: "normal" | "aggressive" | "fallback" */
   level?: CompactionLevel;
@@ -73,6 +73,8 @@ export interface CompactionConfig {
    * attribute the stored summary to the answer it came from.
    */
   onAnswerDiscarded?: () => void;
+  /** Called as each pass starts its model call, so a caller keeps the count when a later pass throws. */
+  onPassStarted?: (kind: "leaf" | "condensed") => void;
 }
 
 /** Token budget the `/compact` route compacts against. */
@@ -375,6 +377,9 @@ export class CompactionEngine {
       }
 
       const passTokensBefore = contextTokens;
+      // Counted before the call: a pass discarded for a changed source spent its model call too.
+      leafPasses += 1;
+      this.config.onPassStarted?.("leaf");
       const leafResult = await unlessSourceChanged(this.leafPass(
         conversationId,
         leafChunk.items,
@@ -396,7 +401,6 @@ export class CompactionEngine {
       });
 
       actionTaken = true;
-      leafPasses += 1;
       createdSummaryId = leafResult.summaryId;
       createdSummaryIds.push(leafResult.summaryId);
       level = leafResult.level;
@@ -420,6 +424,8 @@ export class CompactionEngine {
       }
 
       const passTokensBefore = contextTokens;
+      condensedPasses += 1;
+      this.config.onPassStarted?.("condensed");
       const condenseResult = await unlessSourceChanged(this.condensedPass(
         conversationId,
         candidate.chunk.items,
@@ -442,7 +448,6 @@ export class CompactionEngine {
 
       actionTaken = true;
       condensed = true;
-      condensedPasses += 1;
       createdSummaryId = condenseResult.summaryId;
       createdSummaryIds.push(condenseResult.summaryId);
       level = condenseResult.level;

@@ -183,7 +183,8 @@ it("keeps earlier passes and stops when another writer replaced part of a chunk 
     return "s".repeat(40);
   });
   expect(calls).toBe(2);
-  expect(result).toMatchObject({ actionTaken: true, sourceChanged: true, condensed: false });
+  // The discarded pass spent its model call, so it counts.
+  expect(result).toMatchObject({ actionTaken: true, sourceChanged: true, condensed: false, leafPasses: 2 });
   expect(result.createdSummaryIds).toHaveLength(1);
   expect(discarded).toHaveBeenCalledTimes(1);
   expect((await summaries.getContextItems(conversationId)).map(item => item.summaryId ?? item.messageId))

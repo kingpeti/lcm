@@ -2275,6 +2275,25 @@ describe("PreCompact reply budget", () => {
       })]);
     });
 
+    it("counts the passes of a run that failed after publishing some", async () => {
+      vi.stubEnv("LCM_LEAF_CHUNK_TOKENS", "1000");
+      const cwd = mkdtempSync(join(tmpdir(), "lcm-estimate-failed-"));
+      dirs.push(cwd);
+      const transcriptPath = writeBacklog(cwd, "estimate-failed");
+      let calls = 0;
+      vi.mocked(createOpenAISummarizer).mockReturnValueOnce(async () => {
+        if (++calls === 2) throw new Error("summarizer timed out");
+        return "summary before the failure";
+      });
+      const log = recordingLog();
+      await createCompactHandler(makeConfig("openai"), paths, undefined, log)({} as IncomingMessage, replyRecorder().res, JSON.stringify({
+        session_id: "estimate-failed", cwd, transcript_path: transcriptPath, capture_required: true, reply_budget_ms: 600_000,
+      }));
+      expect(calls).toBe(2);
+      // The first pass was published, the second spent its call before failing.
+      expect(estimates(log)).toEqual([expect.objectContaining({ outcome: "failed", leaf_calls: 2, condensed_calls: 0 })]);
+    });
+
     it("records a run the estimate let through that ran past the budget", async () => {
       const cwd = mkdtempSync(join(tmpdir(), "lcm-estimate-expired-"));
       dirs.push(cwd);

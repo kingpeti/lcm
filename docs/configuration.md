@@ -1149,7 +1149,7 @@ path, sizes, row counts per table and timings.
 Exit codes: `0` the backup is complete; `1` refused before writing (the directory
 exists, not enough free space, a copy's path too long on Windows, no database to
 copy, or `--all` combined with `--project`); `2` at least one database failed, the others were still copied, and
-no manifest was written.
+no manifest was written, or every database was copied but the manifest could not be written.
 
 The default location is on the same disk as the databases: it is a rollback copy,
 not disaster recovery. Pass `--out` on another disk for that. There is no retention:
