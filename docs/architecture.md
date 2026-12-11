@@ -286,7 +286,7 @@ The operations are shaped by what Episodic memory is asked to do:
 - **Find the conversation of a session** — `getOrCreateConversation` opens it on first capture and fills attribution in once a sidecar names a parent; `getOrOpenConversationAt` opens the one a clear starts; `getConversationBySessionId` answers the newest afterwards; `latestActiveConversation` is what a session that captured nothing yet is shown instead.
 - **Append a delta** — `createMessagesBulk` writes the messages past the stored count, `appendContextMessages` puts them at the end of the context, `createMessageParts` keeps their structure; `getMessageCount`, `getMaxSeq` and `getMessages` describe what is stored so the next delta starts after it, and `getSessionMessageCount` / `getSessionMessages` describe it across every conversation of a session. The session pair is what capture compares with a transcript, so it leaves out the event rows compaction writes itself (a message with a `compaction` part), which no transcript holds.
 - **Read the context window** — `getContextItems` for compaction's view of the whole list, `readContextWindow` for a restore's view of its end (the last N summaries and the last N user/assistant messages, with a plain-messages fallback for a conversation captured before context items were materialised), `getContextTokenCount` and `getDistinctDepthsInContext` for the compaction triggers.
-- **Replace a range with a summary** — `insertSummary`, `linkSummaryToMessages` / `linkSummaryToParents` for its lineage, then `replaceContextRangeWithSummary`; `resetConversationContext` undoes every summary of a conversation and rebuilds the context from its messages. `SessionCapture.rebuildTranscript` goes further for a Claude Code session: in one transaction it deletes the conversation's summaries, context items, messages and their full-text rows and the session's replay-ledger rows (`src/claude-rebuild.ts`), then captures the transcript from its first message into the same conversation row.
+- **Replace a range with a summary** — `publishSummary` inserts the summary, links its lineage (messages or parent summaries) and replaces the range in one transaction; compaction passes use it. `insertSummary`, `linkSummaryToMessages` / `linkSummaryToParents` and `replaceContextRangeWithSummary` remain as separate steps; `resetConversationContext` undoes every summary of a conversation and rebuilds the context from its messages. `SessionCapture.rebuildTranscript` goes further for a Claude Code session: in one transaction it deletes the conversation's summaries, context items, messages and their full-text rows and the session's replay-ledger rows (`src/claude-rebuild.ts`), then captures the transcript from its first message into the same conversation row.
 - **Read summaries** — by id, by conversation, deepest-first for a session's restore, newest-first across the project, or as a subtree under `lcm_expand`.
 - **Search** — `searchMessagesSync` / `searchSummariesSync`, full-text with a LIKE fallback, or regex.
 
@@ -575,8 +575,10 @@ worker gate excluded the session meanwhile, the answer is `skipped` with
 `reason: "worker-excluded"` and no context is rendered.
 
 The engine yields to the event loop between leaf and condensed steps and every 64
-items during selection and source preparation. Source links and transactional
-ordinal resequencing use pages of at most 128 items and yield between pages.
+items during selection and source preparation. A pass publishes its summary, source
+links and range replacement in one synchronous transaction (`publishSummary`), so an
+interruption leaves the whole pass or none of it. Transactional ordinal resequencing
+uses pages of at most 128 items and yields between pages.
 Context reads and the initial token count retain their single-statement snapshots.
 Resequencing restores nonnegative, ordered
 ordinals before each yield and commits the complete replacement atomically. The
