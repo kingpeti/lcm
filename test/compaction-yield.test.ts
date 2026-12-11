@@ -52,6 +52,30 @@ it("replaces a context range in one synchronous transaction, so a concurrent BEG
     .toEqual([...messages.slice(0, 10), ...messages.slice(301)].map(message => message.messageId));
 });
 
+it("publishes a leaf pass in one transaction, so a failed context replace leaves no orphan summary", async () => {
+  const { db, summaries, conversationId, messages, compact } = await fixture(6, { leafChunkTokens: 60 }, 30);
+  db.exec(`CREATE TEMP TRIGGER fail_summary_item BEFORE INSERT ON context_items WHEN NEW.item_type = 'summary'
+    BEGIN SELECT RAISE(ABORT, 'replace failed'); END`);
+  await expect(compact(async () => "s".repeat(40))).rejects.toThrow("replace failed");
+  expect((db.prepare("SELECT count(*) AS n FROM summaries").get() as { n: number }).n).toBe(0);
+  expect((db.prepare("SELECT count(*) AS n FROM summary_messages").get() as { n: number }).n).toBe(0);
+  expect((await summaries.getContextItems(conversationId)).map(item => item.messageId))
+    .toEqual(messages.map(message => message.messageId));
+});
+
+it("publishes a condensed pass in one transaction, keeping the leaves it failed to condense", async () => {
+  const { db, summaries, conversationId, compact } = await fixture(6, { leafChunkTokens: 60, condensedTargetTokens: 1 }, 30);
+  db.exec(`CREATE TEMP TRIGGER fail_condensed_item BEFORE INSERT ON context_items WHEN NEW.item_type = 'summary'
+    AND (SELECT kind FROM summaries WHERE summary_id = NEW.summary_id) = 'condensed'
+    BEGIN SELECT RAISE(ABORT, 'replace failed'); END`);
+  await expect(compact(async (_text, _aggressive, options) => options?.isCondensed ? "done" : "s".repeat(40)))
+    .rejects.toThrow("replace failed");
+  const kinds = db.prepare("SELECT kind FROM summaries ORDER BY kind").all() as Array<{ kind: string }>;
+  expect(kinds.map(row => row.kind)).toEqual(["leaf", "leaf", "leaf"]);
+  expect((db.prepare("SELECT count(*) AS n FROM summary_parents").get() as { n: number }).n).toBe(0);
+  expect((await summaries.getContextItems(conversationId)).map(item => item.itemType)).toEqual(["summary", "summary", "summary"]);
+});
+
 it("yields during 30,000-item compaction with unchanged summaries, links and tokens", async () => {
   const { summaries, conversationId, messages, compact } = await fixture(30_000);
   const leafContents: string[] = [];

@@ -1009,31 +1009,57 @@ export class SummaryStore {
 
     this.db.exec("BEGIN");
     try {
-      // 1. Delete context items in the range [startOrdinal, endOrdinal]
-      this.db
-        .prepare(
-          `DELETE FROM context_items
-         WHERE conversation_id = ?
-           AND ordinal >= ?
-           AND ordinal <= ?`,
-        )
-        .run(conversationId, startOrdinal, endOrdinal);
-
-      // 2. Insert the replacement summary item at startOrdinal
-      this.db
-        .prepare(
-          `INSERT INTO context_items (conversation_id, ordinal, item_type, summary_id)
-         VALUES (?, ?, 'summary', ?)`,
-        )
-        .run(conversationId, startOrdinal, summaryId);
-
-      // Ordinals are ordering keys, not positions. Retain gaps so only this range
-      // is touched; the transaction stays synchronous on the pooled connection.
+      this.replaceContextRangeSync(conversationId, startOrdinal, endOrdinal, summaryId);
       this.db.exec("COMMIT");
     } catch (err) {
       this.db.exec("ROLLBACK");
       throw err;
     }
+  }
+
+  /**
+   * Publishes a compaction pass: the summary, its source links and the context range it
+   * replaces, in one transaction, so an interruption never leaves a summary outside the
+   * context. Synchronous inside, like every transaction on the pooled connection.
+   */
+  async publishSummary(input: {
+    summary: CreateSummaryInput;
+    messageIds?: number[];
+    parentSummaryIds?: string[];
+    startOrdinal: number;
+    endOrdinal: number;
+  }): Promise<SummaryRecord> {
+    const { summary, startOrdinal, endOrdinal } = input;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const record = this.insertSummarySync(summary);
+      this.linkSummaryToMessagesSync(summary.summaryId, input.messageIds ?? []);
+      this.linkSummaryToParentsSync(summary.summaryId, input.parentSummaryIds ?? []);
+      this.replaceContextRangeSync(summary.conversationId, startOrdinal, endOrdinal, summary.summaryId);
+      this.db.exec("COMMIT");
+      return record;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  private replaceContextRangeSync(conversationId: number, startOrdinal: number, endOrdinal: number, summaryId: string): void {
+    this.db
+      .prepare(
+        `DELETE FROM context_items
+       WHERE conversation_id = ?
+         AND ordinal >= ?
+         AND ordinal <= ?`,
+      )
+      .run(conversationId, startOrdinal, endOrdinal);
+    // Ordinals are ordering keys, not positions. Retain gaps so only this range is touched.
+    this.db
+      .prepare(
+        `INSERT INTO context_items (conversation_id, ordinal, item_type, summary_id)
+       VALUES (?, ?, 'summary', ?)`,
+      )
+      .run(conversationId, startOrdinal, summaryId);
   }
 
   async getContextTokenCount(conversationId: number): Promise<number> {

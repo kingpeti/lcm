@@ -15,9 +15,7 @@ function makeMinimalStores(): { conversationStore: ConversationStore; summarySto
     getContextItems: vi.fn().mockResolvedValue(contextItems),
     // The publish check reads the chunk's range back unchanged.
     getContextRange: vi.fn().mockResolvedValue(contextItems),
-    insertSummary: vi.fn().mockResolvedValue(undefined),
-    linkSummaryToMessages: vi.fn().mockResolvedValue(undefined),
-    replaceContextRangeWithSummary: vi.fn().mockResolvedValue(undefined),
+    publishSummary: vi.fn().mockResolvedValue(undefined),
     getDistinctDepthsInContext: vi.fn().mockResolvedValue([0]),
   } as unknown as SummaryStore;
 

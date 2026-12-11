@@ -2453,17 +2453,18 @@ describe("PreCompact reply budget", () => {
       });
       const holding = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
-      const replaceRange = SummaryStore.prototype.replaceContextRangeWithSummary;
+      const publishSummary = SummaryStore.prototype.publishSummary;
       let published = 0;
-      const publish = vi.spyOn(SummaryStore.prototype, "replaceContextRangeWithSummary").mockImplementation(
-        async function (this: SummaryStore, ...args: Parameters<SummaryStore["replaceContextRangeWithSummary"]>) {
-          await replaceRange.apply(this, args);
+      const publish = vi.spyOn(SummaryStore.prototype, "publishSummary").mockImplementation(
+        async function (this: SummaryStore, ...args: Parameters<SummaryStore["publishSummary"]>) {
+          const record = await publishSummary.apply(this, args);
           // After the first leaf the run keeps the lease, before its next model call yields it.
           published += 1;
           if (published === 1) {
             holding.resolve();
             await release.promise;
           }
+          return record;
         });
       const log = recordingLog();
       const { res, replied } = replyRecorder();
@@ -2576,17 +2577,18 @@ describe("PreCompact reply budget", () => {
         });
       const holding = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
-      const replaceRange = SummaryStore.prototype.replaceContextRangeWithSummary;
+      const publishSummary = SummaryStore.prototype.publishSummary;
       let held = false;
-      const publish = vi.spyOn(SummaryStore.prototype, "replaceContextRangeWithSummary").mockImplementation(
-        async function (this: SummaryStore, ...args: Parameters<SummaryStore["replaceContextRangeWithSummary"]>) {
-          await replaceRange.apply(this, args);
+      const publish = vi.spyOn(SummaryStore.prototype, "publishSummary").mockImplementation(
+        async function (this: SummaryStore, ...args: Parameters<SummaryStore["publishSummary"]>) {
+          const record = await publishSummary.apply(this, args);
           // Only the PreCompact's own summary publishes after its second Capture.
           if (captures === 2 && !held) {
             held = true;
             holding.resolve();
             await release.promise;
           }
+          return record;
         });
       const { res, replied } = replyRecorder();
       fakeHandlerTimers();
