@@ -577,12 +577,9 @@ worker gate excluded the session meanwhile, the answer is `skipped` with
 The engine yields to the event loop between leaf and condensed steps and every 64
 items during selection and source preparation. A pass publishes its summary, source
 links and range replacement in one synchronous transaction (`publishSummary`), so an
-interruption leaves the whole pass or none of it. Transactional ordinal resequencing
-uses pages of at most 128 items and yields between pages.
-Context reads and the initial token count retain their single-statement snapshots.
-Resequencing restores nonnegative, ordered
-ordinals before each yield and commits the complete replacement atomically. The
-project mutation lease remains held during database work. Message event-column
+interruption leaves all three or none of them; the pass's compaction event is written
+afterwards, best-effort. Context reads and the initial token count retain their
+single-statement snapshots. The project mutation lease remains held during database work. Message event-column
 presence is checked once per connection, including legacy read-only schemas, and
 message-by-id reads reuse a prepared statement.
 The 30,000-item timer regression enforces a maximum event-loop gap of 1,000 ms.

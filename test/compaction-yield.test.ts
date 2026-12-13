@@ -59,6 +59,7 @@ it("publishes a leaf pass in one transaction, so a failed context replace leaves
   await expect(compact(async () => "s".repeat(40))).rejects.toThrow("replace failed");
   expect((db.prepare("SELECT count(*) AS n FROM summaries").get() as { n: number }).n).toBe(0);
   expect((db.prepare("SELECT count(*) AS n FROM summary_messages").get() as { n: number }).n).toBe(0);
+  expect((db.prepare("SELECT count(*) AS n FROM summaries_fts").get() as { n: number }).n).toBe(0);
   expect((await summaries.getContextItems(conversationId)).map(item => item.messageId))
     .toEqual(messages.map(message => message.messageId));
 });

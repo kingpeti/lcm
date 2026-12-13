@@ -1039,7 +1039,9 @@ export class SummaryStore {
       this.db.exec("COMMIT");
       return record;
     } catch (err) {
-      this.db.exec("ROLLBACK");
+      // SQLite ends the transaction itself on some failures (a full disk, an I/O error); a
+      // ROLLBACK would then throw "no transaction is active" in place of the cause.
+      try { this.db.exec("ROLLBACK"); } catch { /* already rolled back */ }
       throw err;
     }
   }
