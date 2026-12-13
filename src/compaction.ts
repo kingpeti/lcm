@@ -1083,46 +1083,37 @@ export class CompactionEngine {
     const tokenCount = estimateTokens(summary.content);
     const dated = messageContents.filter(message => message.eventAt);
     const bounds = dated.length ? dated : messageContents;
+    const ordinals = messageItems.map((item) => item.ordinal);
 
-    await this.summaryStore.insertSummary({
-      summaryId,
-      conversationId,
-      kind: "leaf",
-      hasEventTime: dated.length > 0,
-      depth: 0,
-      content: summary.content,
-      tokenCount,
-      fileIds,
-      earliestAt:
-        bounds.length > 0
-          ? new Date(Math.min(...bounds.map((message) => message.createdAt.getTime())))
-          : undefined,
-      latestAt:
-        bounds.length > 0
-          ? new Date(Math.max(...bounds.map((message) => message.createdAt.getTime())))
-          : undefined,
-      descendantCount: 0,
-      descendantTokenCount: 0,
-      sourceMessageTokenCount: messageContents.reduce(
-        (sum, message) => sum + Math.max(0, Math.floor(message.tokenCount)),
-        0,
-      ),
-    });
-
-    // Link to source messages
-    const messageIds = messageContents.map((m) => m.messageId);
-    await this.summaryStore.linkSummaryToMessages(summaryId, messageIds);
-
-    // Replace the message range in context with the new summary
-    const ordinals = messageItems.map((ci) => ci.ordinal);
-    const startOrdinal = Math.min(...ordinals);
-    const endOrdinal = Math.max(...ordinals);
-
-    await this.summaryStore.replaceContextRangeWithSummary({
-      conversationId,
-      startOrdinal,
-      endOrdinal,
-      summaryId,
+    // One transaction with its links and the range it replaces: never an orphan summary.
+    await this.summaryStore.publishSummary({
+      summary: {
+        summaryId,
+        conversationId,
+        kind: "leaf",
+        hasEventTime: dated.length > 0,
+        depth: 0,
+        content: summary.content,
+        tokenCount,
+        fileIds,
+        earliestAt:
+          bounds.length > 0
+            ? new Date(Math.min(...bounds.map((message) => message.createdAt.getTime())))
+            : undefined,
+        latestAt:
+          bounds.length > 0
+            ? new Date(Math.max(...bounds.map((message) => message.createdAt.getTime())))
+            : undefined,
+        descendantCount: 0,
+        descendantTokenCount: 0,
+        sourceMessageTokenCount: messageContents.reduce(
+          (sum, message) => sum + Math.max(0, Math.floor(message.tokenCount)),
+          0,
+        ),
+      },
+      messageIds: messageContents.map((message) => message.messageId),
+      startOrdinal: Math.min(...ordinals),
+      endOrdinal: Math.max(...ordinals),
     });
 
     return { summaryId, level: summary.level, content: summary.content, tokenDelta: tokenCount - replacedTokens };
@@ -1189,73 +1180,63 @@ export class CompactionEngine {
     const summaryId = generateSummaryId(condensed.content);
     const tokenCount = estimateTokens(condensed.content);
     const knownBounds = this.summaryStore.getSourceEventTimeBounds(summaryRecords.map(summary => summary.summaryId));
+    const ordinals = summaryItems.map((item) => item.ordinal);
 
-    await this.summaryStore.insertSummary({
-      summaryId,
-      conversationId,
-      kind: "condensed",
-      hasEventTime: knownBounds !== null,
-      depth: targetDepth + 1,
-      content: condensed.content,
-      tokenCount,
-      fileIds,
-      earliestAt:
-        knownBounds?.earliestAt ?? (summaryRecords.length > 0
-          ? new Date(
-              Math.min(
-                ...summaryRecords.map((summary) =>
-                  (summary.earliestAt ?? summary.createdAt).getTime(),
+    await this.summaryStore.publishSummary({
+      summary: {
+        summaryId,
+        conversationId,
+        kind: "condensed",
+        hasEventTime: knownBounds !== null,
+        depth: targetDepth + 1,
+        content: condensed.content,
+        tokenCount,
+        fileIds,
+        earliestAt:
+          knownBounds?.earliestAt ?? (summaryRecords.length > 0
+            ? new Date(
+                Math.min(
+                  ...summaryRecords.map((summary) =>
+                    (summary.earliestAt ?? summary.createdAt).getTime(),
+                  ),
                 ),
-              ),
-            )
-          : undefined),
-      latestAt:
-        knownBounds?.latestAt ?? (summaryRecords.length > 0
-          ? new Date(
-              Math.max(
-                ...summaryRecords.map((summary) => (summary.latestAt ?? summary.createdAt).getTime()),
-              ),
-            )
-          : undefined),
-      descendantCount: summaryRecords.reduce((count, summary) => {
-        const childDescendants =
-          typeof summary.descendantCount === "number" && Number.isFinite(summary.descendantCount)
-            ? Math.max(0, Math.floor(summary.descendantCount))
-            : 0;
-        return count + childDescendants + 1;
-      }, 0),
-      descendantTokenCount: summaryRecords.reduce((count, summary) => {
-        const childDescendantTokens =
-          typeof summary.descendantTokenCount === "number" &&
-          Number.isFinite(summary.descendantTokenCount)
-            ? Math.max(0, Math.floor(summary.descendantTokenCount))
-            : 0;
-        return count + Math.max(0, Math.floor(summary.tokenCount)) + childDescendantTokens;
-      }, 0),
-      sourceMessageTokenCount: summaryRecords.reduce((count, summary) => {
-        const sourceTokens =
-          typeof summary.sourceMessageTokenCount === "number" &&
-          Number.isFinite(summary.sourceMessageTokenCount)
-            ? Math.max(0, Math.floor(summary.sourceMessageTokenCount))
-            : 0;
-        return count + sourceTokens;
-      }, 0),
-    });
-
-    // Link to parent summaries
-    const parentSummaryIds = summaryRecords.map((s) => s.summaryId);
-    await this.summaryStore.linkSummaryToParents(summaryId, parentSummaryIds);
-
-    // Replace all summary items in context with the condensed summary
-    const ordinals = summaryItems.map((ci) => ci.ordinal);
-    const startOrdinal = Math.min(...ordinals);
-    const endOrdinal = Math.max(...ordinals);
-
-    await this.summaryStore.replaceContextRangeWithSummary({
-      conversationId,
-      startOrdinal,
-      endOrdinal,
-      summaryId,
+              )
+            : undefined),
+        latestAt:
+          knownBounds?.latestAt ?? (summaryRecords.length > 0
+            ? new Date(
+                Math.max(
+                  ...summaryRecords.map((summary) => (summary.latestAt ?? summary.createdAt).getTime()),
+                ),
+              )
+            : undefined),
+        descendantCount: summaryRecords.reduce((count, summary) => {
+          const childDescendants =
+            typeof summary.descendantCount === "number" && Number.isFinite(summary.descendantCount)
+              ? Math.max(0, Math.floor(summary.descendantCount))
+              : 0;
+          return count + childDescendants + 1;
+        }, 0),
+        descendantTokenCount: summaryRecords.reduce((count, summary) => {
+          const childDescendantTokens =
+            typeof summary.descendantTokenCount === "number" &&
+            Number.isFinite(summary.descendantTokenCount)
+              ? Math.max(0, Math.floor(summary.descendantTokenCount))
+              : 0;
+          return count + Math.max(0, Math.floor(summary.tokenCount)) + childDescendantTokens;
+        }, 0),
+        sourceMessageTokenCount: summaryRecords.reduce((count, summary) => {
+          const sourceTokens =
+            typeof summary.sourceMessageTokenCount === "number" &&
+            Number.isFinite(summary.sourceMessageTokenCount)
+              ? Math.max(0, Math.floor(summary.sourceMessageTokenCount))
+              : 0;
+          return count + sourceTokens;
+        }, 0),
+      },
+      parentSummaryIds: summaryRecords.map((summary) => summary.summaryId),
+      startOrdinal: Math.min(...ordinals),
+      endOrdinal: Math.max(...ordinals),
     });
 
     return { summaryId, level: condensed.level, tokenDelta: tokenCount - summaryRecords.reduce((sum, source) => sum + source.tokenCount, 0) };
