@@ -8,7 +8,7 @@ import { SessionCapture } from "../src/capture.js";
 import { runLcmMigrations } from "../src/db/migration.js";
 import { tokenadeFold } from "../src/message-content.js";
 import { ScrubEngine } from "../src/scrub.js";
-import { applyFoldRepair, planFoldRepair, restoreFold, tokenadeStash, tokenadeStashDir } from "../src/tokenade-folds.js";
+import { applyFoldRepair, foldRepairCandidateIds, planFoldRepair, restoreFold, tokenadeStash, tokenadeStashDir } from "../src/tokenade-folds.js";
 import { transcriptSource } from "../src/transcript-source.js";
 
 const placeholder = (tokens: number, hash: string) => `[tokenade:elided ${tokens} tokens on cold resume — recover: tokenade expand-ref ${hash}]`;
@@ -28,8 +28,8 @@ describe("tokenade stash", () => {
   it("resolves the folder as tokenade does, treating an empty variable as unset", () => {
     expect(tokenadeStashDir({ TOKENADE_STASH_DIR: "/s", XDG_CACHE_HOME: "/x" })).toBe("/s");
     expect(tokenadeStashDir({ TOKENADE_STASH_DIR: "", XDG_CACHE_HOME: "/x", LOCALAPPDATA: "/l" })).toBe(join("/x", "tokenade", "stash"));
-    expect(tokenadeStashDir({ LOCALAPPDATA: "/l", HOME: "/h" })).toBe(join("/l", "tokenade", "stash"));
-    expect(tokenadeStashDir({ HOME: "/h", USERPROFILE: "/u" })).toBe(join("/h", ".cache", "tokenade", "stash"));
+    expect(tokenadeStashDir({ LOCALAPPDATA: "/l", HOME: "/h" })).toBe(join("/l", "tokenade", "stash")); // home-stub: an argument, not the test environment
+    expect(tokenadeStashDir({ HOME: "/h", USERPROFILE: "/u" })).toBe(join("/h", ".cache", "tokenade", "stash")); // home-stub: an argument, not the test environment
     expect(tokenadeStashDir({ USERPROFILE: "/u" })).toBe(join("/u", "AppData", "Local", "tokenade", "stash"));
     expect(tokenadeStashDir({})).toBeUndefined();
   });
@@ -145,6 +145,70 @@ describe("a Claude transcript tokenade folded before lcm stored it", () => {
     expect(await planFoldRepair(db, { sessionId: "session", transcriptPath: path, scrub })).toMatchObject({ kind: "aligned", kept: 0 });
     appendAfterRewrite("q2");
     expect((await capture.captureTranscript(input))?.records.map((record) => record.content)).toEqual(["q2"]);
+  });
+
+  it("scrubs a restored original before storing it, at capture and at repair", async () => {
+    const secretCommand = `${head}\nexport KEY=SECRET_EXAMPLE\n${"print('x')\n".repeat(200)}PY`;
+    const secretOutput = `KEY=SECRET_EXAMPLE\n${output}`;
+    writeFileSync(path, [
+      line({ message: { role: "assistant", content: [{ type: "tool_use", id: "call", name: "Bash", input: { command: `${head}\n${placeholder(380, hashOf(secretCommand))}` } }] } }),
+      line({ message: { role: "user", content: [{ type: "tool_result", tool_use_id: "call", content: placeholder(1100, hashOf(secretOutput)) }] } }),
+    ].join(""));
+    const stashSecrets = () => {
+      writeFileSync(join(stash, `${hashOf(secretCommand)}.txt`), secretCommand);
+      writeFileSync(join(stash, `${hashOf(secretOutput)}.txt`), secretOutput);
+    };
+    const everythingStored = () => JSON.stringify([stored(), storedInputs(), db.prepare("SELECT content FROM messages_fts").all()]);
+
+    await capture.captureTranscript(input);
+    stashSecrets();
+    expect(applyFoldRepair(db, await planFoldRepair(db, { sessionId: "session", transcriptPath: path, scrub }))).toBe(2);
+    expect(everythingStored()).toContain("KEY=[REDACTED]");
+    expect(everythingStored()).not.toContain("SECRET_EXAMPLE");
+
+    db.close();
+    db = new DatabaseSync(":memory:");
+    runLcmMigrations(db);
+    capture = new SessionCapture(db, "project", scrubber);
+    expect((await capture.captureTranscript(input))?.folds).toEqual({ expanded: 2, kept: 0 });
+    expect(everythingStored()).toContain("KEY=[REDACTED]");
+    expect(everythingStored()).not.toContain("SECRET_EXAMPLE");
+  });
+
+  it("lets other work run between originals, at capture and at repair", async () => {
+    const outputs = Array.from({ length: 4 }, (_, index) => `output ${index}\n${output}`);
+    writeFileSync(path, outputs.map((text, index) => line({ message: { role: "user", content: [{ type: "tool_result", tool_use_id: `call${index}`, content: placeholder(1100, hashOf(text)) }] } })).join(""));
+    await capture.captureTranscript(input);
+    for (const text of outputs) writeFileSync(join(stash, `${hashOf(text)}.txt`), text);
+    // Each original takes longer to scrub than one slice; other work is a setImmediate chain.
+    const order: string[] = [];
+    const slowScrub = (text: string) => {
+      if (text.startsWith("output ")) {
+        order.push("scrub");
+        const until = performance.now() + 12;
+        while (performance.now() < until) { /* busy */ }
+      }
+      return text;
+    };
+    const interleaved = async (work: () => Promise<unknown>) => {
+      order.length = 0;
+      let running = true;
+      const tick = () => { order.push("other"); if (running) setImmediate(tick); };
+      setImmediate(tick);
+      await work();
+      running = false;
+      return order.slice(order.indexOf("scrub"), order.lastIndexOf("scrub")).filter((step) => step === "other").length;
+    };
+    expect(await interleaved(() => planFoldRepair(db, { sessionId: "session", transcriptPath: path, scrub: slowScrub }))).toBeGreaterThanOrEqual(3);
+    expect(await interleaved(() => transcriptSource("claude").read(path, undefined, { ...input, scrub: slowScrub, expandFolds: true }))).toBeGreaterThanOrEqual(3);
+  });
+
+  it("plans on a database no migration gave the tool-call table", async () => {
+    await capture.captureTranscript(input);
+    stashOriginals();
+    db.exec("DROP TABLE transcript_tool_calls");
+    expect(foldRepairCandidateIds(db)).toEqual(["session"]);
+    expect(await planFoldRepair(db, { sessionId: "session", transcriptPath: path, scrub })).toMatchObject({ kind: "repairable", rows: [{ content: output }], calls: [], kept: 0 });
   });
 
   it("never replaces an original lcm stored before the fold", async () => {

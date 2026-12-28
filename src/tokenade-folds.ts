@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { readClaudeTranscriptDelta } from "./claude-transcript-reader.js";
+import { yieldToEventLoop } from "./daemon/project-queue.js";
 import { compareStoredMessageContent, holdsTokenadePlaceholder, normalizeMessageContent, tokenadeFold } from "./message-content.js";
 import { ConversationStore } from "./store/conversation-store.js";
 import { storedInput } from "./store/tool-call-store.js";
@@ -86,18 +87,31 @@ export function restoreFold(folded: string, read: StashReader): string | undefin
   return original !== undefined && original.startsWith(fold?.head ?? "") ? original : undefined;
 }
 
+/** How long restoring runs before it lets the daemon serve other requests: an original is large, and scrubbing it is slow. */
+const RESTORE_YIELD_BUDGET_MS = 10;
+
+/** A function to await between messages, which yields once the budget since the last yield is spent. */
+function restorePacer(): () => Promise<void> {
+  let sliceStarted = performance.now();
+  return async () => {
+    if (performance.now() - sliceStarted < RESTORE_YIELD_BUDGET_MS) return;
+    await yieldToEventLoop();
+    sliceStarted = performance.now();
+  };
+}
+
 /**
- * `message` with every fold restored, and its tool calls, when stored in its place it still
- * matches the folded transcript row: otherwise the next capture could not verify stored history.
+ * `message` with every fold restored, its stored form and its tool calls, when stored in its place
+ * it still matches the folded transcript row: otherwise the next capture could not verify stored history.
  */
 function restoreMessage(message: ParsedMessage, scrub: (text: string) => string, read: StashReader):
-  { message: ParsedMessage; toolCalls: TranscriptToolCall[] } | undefined {
+  { message: ParsedMessage; stored: string; toolCalls: TranscriptToolCall[] } | undefined {
   const parsed = unfoldClaudeMessage(message, (folded) => restoreFold(folded, read));
   const restored = parsed?.message;
   if (!restored || restored.role !== message.role) return undefined;
   const stored = normalizeMessageContent(scrub(restored.content));
   return compareStoredMessageContent(stored, message.content, scrub, true) === undefined
-    ? undefined : { message: restored, toolCalls: parsed.toolCalls ?? [] };
+    ? undefined : { message: restored, stored, toolCalls: parsed.toolCalls ?? [] };
 }
 
 /** Folded transcript rows a capture stored restored, and those it stored as the transcript holds them. */
@@ -111,23 +125,27 @@ export interface FoldedRows {
  * and its tool calls with the restored message's. A message whose folds cannot all be restored is
  * kept as the transcript holds it.
  */
-export function expandFoldedMessages(
+export async function expandFoldedMessages(
   messages: ParsedMessage[], toolCalls: TranscriptToolCall[], scrub: (text: string) => string,
   read: StashReader = tokenadeStash(),
-): { messages: ParsedMessage[]; toolCalls: TranscriptToolCall[]; folds: FoldedRows } {
+): Promise<{ messages: ParsedMessage[]; toolCalls: TranscriptToolCall[]; folds: FoldedRows }> {
   const folds: FoldedRows = { expanded: 0, kept: 0 };
   const restoredCalls = new Map<ParsedMessage, TranscriptToolCall[]>();
-  const expanded = messages.map((message) => {
-    if (!message.elided) return message;
-    const restored = restoreMessage(message, scrub, read);
-    if (!restored) {
-      folds.kept++;
-      return message;
+  const pace = restorePacer();
+  const expanded: ParsedMessage[] = [];
+  for (const message of messages) {
+    if (!message.elided) {
+      expanded.push(message);
+      continue;
     }
-    folds.expanded++;
-    restoredCalls.set(message, restored.toolCalls);
-    return restored.message;
-  });
+    await pace();
+    const restored = restoreMessage(message, scrub, read);
+    expanded.push(restored?.message ?? message);
+    if (restored) {
+      folds.expanded++;
+      restoredCalls.set(message, restored.toolCalls);
+    } else folds.kept++;
+  }
   if (folds.expanded === 0) return { messages, toolCalls, folds };
   const replaced = new Set<ParsedMessage>();
   return {
@@ -143,11 +161,16 @@ export function expandFoldedMessages(
   };
 }
 
+/** A preview opens the database read-only, so it can meet one no migration gave this table yet. */
+function hasToolCalls(db: DatabaseSync): boolean {
+  return db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'transcript_tool_calls'").get() !== undefined;
+}
+
 /** Sessions with a stored row or tool-call input that holds a tokenade placeholder, in id order. */
 export function foldRepairCandidateIds(db: DatabaseSync): string[] {
   return (db.prepare(`SELECT c.session_id AS sessionId FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id
       WHERE instr(m.content, '[tokenade:elided ') > 0
-    UNION SELECT session_id FROM transcript_tool_calls WHERE instr(input, '[tokenade:elided ') > 0
+    ${hasToolCalls(db) ? "UNION SELECT session_id FROM transcript_tool_calls WHERE instr(input, '[tokenade:elided ') > 0" : ""}
     ORDER BY 1`).all() as Array<{ sessionId: string }>).map((row) => row.sessionId);
 }
 
@@ -179,7 +202,7 @@ export async function planFoldRepair(db: DatabaseSync, input: {
     JOIN conversations c ON c.conversation_id = m.conversation_id
     WHERE c.session_id = ? AND instr(m.content, '[tokenade:elided ') > 0`).all(sessionId) as Array<{ messageId: number; content: string }>)
     .filter((row) => holdsTokenadePlaceholder(row.content));
-  const storedCalls = (db.prepare(`SELECT call_id AS callId, message_id AS messageId, input FROM transcript_tool_calls
+  const storedCalls = !hasToolCalls(db) ? [] : (db.prepare(`SELECT call_id AS callId, message_id AS messageId, input FROM transcript_tool_calls
     WHERE session_id = ? AND instr(input, '[tokenade:elided ') > 0`).all(sessionId) as Array<{ callId: string; messageId: number; input: string }>)
     .filter((call) => holdsTokenadePlaceholder(call.input));
   const plan: FoldRepairPlan = { sessionId, kind: "aligned", rows: [], calls: [], kept: storedRows.length + storedCalls.length };
@@ -201,17 +224,18 @@ export async function planFoldRepair(db: DatabaseSync, input: {
     }
   }
   const read = input.read ?? tokenadeStash();
+  const pace = restorePacer();
   for (const message of transcript.messages) {
     if (!message.elided) continue;
+    await pace();
     const key = rowsByContent.size > 0 ? normalizeMessageContent(scrub(message.content)) : undefined;
     const rows = key === undefined ? [] : rowsByContent.get(key) ?? [];
     const calls = (foldedCalls.get(message) ?? []).filter((call) => callsById.get(call.callId)?.input === storedInput(call, scrub).text);
     if (rows.length === 0 && calls.length === 0) continue;
     const restored = restoreMessage(message, scrub, read);
     if (!restored) continue;
-    const content = normalizeMessageContent(scrub(restored.message.content));
     for (const row of rows) {
-      if (row.content !== content) plan.rows.push({ messageId: row.messageId, storedContent: row.content, content, tokenCount: restored.message.tokenCount });
+      if (row.content !== restored.stored) plan.rows.push({ messageId: row.messageId, storedContent: row.content, content: restored.stored, tokenCount: restored.message.tokenCount });
     }
     if (key !== undefined) rowsByContent.delete(key);
     for (const call of calls) {

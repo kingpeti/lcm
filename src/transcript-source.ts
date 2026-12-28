@@ -312,7 +312,7 @@ const claudeSource: TranscriptSource = {
     }
     // Only rows past the validated stored prefix: a stored row is never replaced from the stash.
     const unstored = delta.resumed ? messages : messages.slice(storedCount);
-    const expanded = ctx.expandFolds ? expandFoldedMessages(unstored, delta.toolCalls, ctx.scrub) : undefined;
+    const expanded = ctx.expandFolds ? await expandFoldedMessages(unstored, delta.toolCalls, ctx.scrub) : undefined;
     const fresh = expanded?.messages ?? unstored;
     return {
       messages: fresh,
