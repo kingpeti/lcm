@@ -1,0 +1,19 @@
+src/store/conversation-store.ts
+  s_72059bc161fb1f::t_02c12ffcd85ed4 531-533
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6054082060fa5d8df19806475c40a84ddd9f6cf4",
+  "prompts": {},
+  "sessions": {
+    "s_72059bc161fb1f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6b54b919-56ad-48f7-842f-892d7cf764f5",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Peter Szabó <peti@msoft.hu>"
+    }
+  }
+}

@@ -1,0 +1,19 @@
+test/tokenade-folds.test.ts
+  s_72059bc161fb1f::t_99650351d28807 11,31-32,150-213
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7ead30fc393205410913a69a7d42cf7adae4fb58",
+  "prompts": {},
+  "sessions": {
+    "s_72059bc161fb1f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6b54b919-56ad-48f7-842f-892d7cf764f5",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Peter Szabó <peti@msoft.hu>"
+    }
+  }
+}
