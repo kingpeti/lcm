@@ -1,0 +1,45 @@
+.changeset/exclude-subagent-compaction.md
+  s_72059bc161fb1f::t_86e26835fcffd7 1-5
+docs/configuration.md
+  s_72059bc161fb1f::t_02029fd1f1028d 1217-1226
+docs/import.md
+  s_72059bc161fb1f::t_38e7de16a98e8b 187
+docs/kp8-scope.md
+  s_72059bc161fb1f::t_f9b68faf81e7a5 3-4,8-9,62,70-71,75-77
+src/batch-compact.ts
+  s_72059bc161fb1f::t_ed26129b559e22 2,172-174
+src/cli-help.ts
+  s_72059bc161fb1f::t_13764bac7dc3b8 237
+src/import-summary.ts
+  s_72059bc161fb1f::t_938103866f5f71 116
+src/replay-resume.ts
+  s_72059bc161fb1f::t_6e5ad559223c66 24,800-803,810
+src/search/native-history.ts
+  s_72059bc161fb1f::t_dc30a397dac485 277-285
+test/batch-compact.test.ts
+  s_72059bc161fb1f::t_d3835258570ca9 227-254
+test/bin/golden/snapshots/c01.out
+  s_72059bc161fb1f::t_fe34db0de1036a 23
+test/bin/golden/snapshots/c02.out
+  s_72059bc161fb1f::t_893a9c3a6ed822 23
+test/bin/golden/snapshots/c04.out
+  s_72059bc161fb1f::t_84b89ab037b86d 23
+test/replay-resume.test.ts
+  s_72059bc161fb1f::t_08702612f3e15d 348-368
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3a6cc098de13293de5639afb954997e3c56d4159",
+  "prompts": {},
+  "sessions": {
+    "s_72059bc161fb1f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6b54b919-56ad-48f7-842f-892d7cf764f5",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Peter Szabó <peti@msoft.hu>"
+    }
+  }
+}
