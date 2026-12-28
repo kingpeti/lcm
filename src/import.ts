@@ -16,7 +16,9 @@ import { discoverSubagentTranscripts, type SubagentAttribution } from "./subagen
 import { isSessionComplete } from "./capture.js";
 import { claudeRebuildCandidateIds, planSessionRebuild, type SessionRebuildPlan } from "./claude-rebuild.js";
 import { planCutRowRepair, type CutRepairClient, type CutRowRepairPlan } from "./cut-row-repair.js";
+import { foldRepairCandidateIds, planFoldRepair, tokenadeStash, type FoldRepairPlan } from "./tokenade-folds.js";
 import { ScrubEngine } from "./scrub.js";
+import { workerExcluded } from "./worker-session.js";
 import { parseTranscript } from "./transcript.js";
 import {
   appendReplayManifestSessions,
@@ -1016,6 +1018,102 @@ export async function repairCutRows(
       }
     } catch (error) {
       result.failedProjects.push({ cwd, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return result;
+}
+
+export interface FoldRepairRunResult {
+  sessions: Array<{ cwd: string; transcriptPath?: string; plan: FoldRepairPlan; repaired?: number; backupPath?: string; removedBackups?: string[]; error?: string }>;
+  failedProjects: Array<{ cwd: string; error: string }>;
+}
+
+/**
+ * Finds stored Claude Code rows and tool-call inputs that hold a tokenade placeholder, per
+ * project, from the project database opened read-only and the session's transcript, with their
+ * originals in tokenade's stash. With `apply`, the daemon plans each session again under the
+ * project lease and writes it, backing the project database up with the first one. A failed session
+ * leaves the others to be repaired; a failed backup stops its project, and a daemon without this
+ * repair stops every further write.
+ */
+export async function expandFoldedRows(client: DaemonClient | undefined, options: RebuildOptions): Promise<FoldRepairRunResult> {
+  const result: FoldRepairRunResult = { sessions: [], failedProjects: [] };
+  const claudeProjectsDir = options._claudeProjectsDir ?? join(homedir(), ".claude", "projects");
+  const cwds = options.all ? [...new Set(buildProjectMap(options.paths).values())] : [options.cwd ?? process.cwd()];
+  let writer = options.apply ? client : undefined;
+  for (const cwd of cwds) {
+    const dbPath = projectDbPath(cwd, options.paths);
+    if (!existsSync(dbPath)) continue;
+    const reports: FoldRepairRunResult["sessions"] = [];
+    try {
+      const transcripts = new Map(findSessionFiles(join(claudeProjectsDir, claudeProjectSlug(cwd))).map((file) => [file.sessionId, file.path]));
+      const scrubber = await ScrubEngine.forProject(options.sensitivePatterns ?? [], projectDir(cwd, options.paths));
+      const scrub = (text: string) => scrubber.scrubWithCounts(text).text;
+      const read = tokenadeStash();
+      const db = getLcmConnection(dbPath, { readOnly: true });
+      try {
+        for (const sessionId of foldRepairCandidateIds(db)) {
+          if (options.sessionId !== undefined && sessionId !== options.sessionId) continue;
+          const own = transcripts.get(sessionId);
+          let transcriptPath = own;
+          let plan = await planFoldRepair(db, { sessionId, transcriptPath, scrub, read });
+          // A session can be stored under a project other than the one whose folder holds its transcript,
+          // and a cwd change leaves a copy in each folder, of which only one may hold the folded rows.
+          const copies = plan.kept === 0 || !existsSync(claudeProjectsDir) ? [] : readdirSync(claudeProjectsDir)
+            .map((folder) => join(claudeProjectsDir, folder, `${sessionId}.jsonl`))
+            .filter((path) => path !== own && existsSync(path));
+          for (const copy of copies) {
+            if (plan.kept === 0) break;
+            const other = await planFoldRepair(db, { sessionId, transcriptPath: copy, scrub, read });
+            if (transcriptPath === undefined || other.kept < plan.kept) [plan, transcriptPath] = [other, copy];
+          }
+          // The daemon answers for an excluded session without repairing it.
+          if (plan.kind === "repairable" && workerExcluded(cwd, sessionId, options.paths, transcriptPath)) {
+            plan = { sessionId, kind: "unavailable", rows: [], calls: [], kept: plan.rows.length + plan.calls.length + plan.kept, reason: "worker session is excluded from capture" };
+          }
+          if (plan.kind !== "aligned" || plan.kept > 0) reports.push({ cwd, transcriptPath, plan });
+        }
+      } finally {
+        closeLcmConnection(dbPath, { readOnly: true });
+      }
+    } catch (error) {
+      result.failedProjects.push({ cwd, error: error instanceof Error ? error.message : String(error) });
+      continue;
+    }
+    result.sessions.push(...reports);
+    let backedUp = false;
+    for (const report of reports) {
+      if (!writer) break;
+      if (report.plan.kind !== "repairable") continue;
+      const recordBackup = (answer: { backupPath?: string; removedBackups?: string[] } | undefined): void => {
+        report.backupPath = answer?.backupPath;
+        report.removedBackups = answer?.removedBackups;
+        if (answer?.backupPath) backedUp = true;
+      };
+      try {
+        const applied = await writer.post<{ repair?: FoldRepairPlan; repaired?: number; backupPath?: string; removedBackups?: string[] }>("/ingest", {
+          session_id: report.plan.sessionId, cwd, transcript_path: report.transcriptPath, source: "import", client: "claude",
+          expand_folds: true, ...(backedUp ? {} : { backup: true }),
+        });
+        recordBackup(applied);
+        // A daemon older than this flag takes the request for an ordinary capture and answers without a repair.
+        if (applied.repair === undefined) {
+          report.error = "the running daemon does not support --expand-folds; restart it on this lcm build";
+          result.failedProjects.push({ cwd, error: report.error });
+          writer = undefined;
+          break;
+        }
+        report.plan = applied.repair;
+        report.repaired = applied.repaired;
+      } catch (error) {
+        // A repair that fails after its backup names the copy in the error's body.
+        recordBackup((error as { body?: { backupPath?: string; removedBackups?: string[] } }).body);
+        report.error = error instanceof Error ? error.message : String(error);
+        if (!backedUp && report.error.includes("backup failed")) {
+          result.failedProjects.push({ cwd, error: report.error });
+          break;
+        }
+      }
     }
   }
   return result;
