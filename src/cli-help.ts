@@ -234,7 +234,7 @@ const HELP: Record<string, CommandHelp> = {
       ["lcm compact --all --replay", "Rebuild all projects with threaded context (slow)"],
       ["lcm compact --no-promote", "Compact without auto-promoting new insights"],
     ],
-    notes: "When invoked via the PreCompact hook (piped stdin), runs automatically during Claude Code context compaction. After a successful compact, promote runs automatically to surface new insights to long-term memory.",
+    notes: "When invoked via the PreCompact hook (piped stdin), runs automatically during Claude Code context compaction. After a successful compact, promote runs automatically to surface new insights to long-term memory. Subagent conversations are not compacted; lcm grep still finds their raw messages.",
   },
 
   import: {

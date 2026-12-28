@@ -275,6 +275,15 @@ export const SUBAGENT_SESSION_PREFIX = "agent-";
 const SUBAGENT_SESSION = new RegExp(`^${SUBAGENT_SESSION_PREFIX}`);
 
 /**
+ * SQL that is true for a subagent's conversation `c`: one named as such, or attributed to a parent.
+ * Asks the store which it can tell, since a read-only scan can open one no migration gave the parent column.
+ */
+export function subagentConversationSql(db: DatabaseSync): string {
+  const attributed = db.prepare("SELECT 1 FROM pragma_table_info('conversations') WHERE name = 'parent_session_id'").get() !== undefined;
+  return `(c.session_id GLOB '${SUBAGENT_SESSION_PREFIX}*'${attributed ? " OR c.parent_session_id IS NOT NULL" : ""})`;
+}
+
+/**
  * Drop subagent transcripts from the ranked candidates.
  *
  * They are 78% of ingested sessions here — above 90% on some projects — and

@@ -345,6 +345,27 @@ describe("replay run manifest + ledger", () => {
     }
   });
 
+  it("clearReplayState of lcm compact keeps a subagent's summaries, which no compact run would rewrite", async () => {
+    const sessions = [{ sessionId: "s1" }, { sessionId: "agent-1" }];
+    for (const { command, kept } of [{ command: "compact", kept: ["sum-agent"] }, { command: "import", kept: [] }] as const) {
+      const lcmDir = makeTmpDir();
+      const cwd = `/test/replay-clear-subagent-${command}`;
+      const dbPath = makeProjectDb(lcmDir, cwd);
+      insertSummary(dbPath, "sum-main", "summary", "s1");
+      insertSummary(dbPath, "sum-agent", "summary", "agent-1");
+      createReplayRun({ cwd, lcmDir, command, runId: replayRunId(), sessions });
+
+      expect(await clearReplayState({ cwd, lcmDir, command })).toBe(true);
+
+      const db = new DatabaseSync(dbPath);
+      try {
+        expect((db.prepare("SELECT summary_id AS id FROM summaries").all() as { id: string }[]).map((row) => row.id)).toEqual(kept);
+      } finally {
+        db.close();
+      }
+    }
+  });
+
   it("clearReplayState drops the other command's ledger rows for the wiped sessions", async () => {
     const lcmDir = makeTmpDir();
     const cwd = "/test/replay-clear-cross";
