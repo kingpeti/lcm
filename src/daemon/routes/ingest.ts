@@ -66,8 +66,9 @@ export interface IngestInput {
   /** With `rebuild`: back the project database up first, and rebuild nothing when that fails. */
   backup?: boolean;
   /**
-   * With `rebuild` on a Claude Code session: instead of rebuilding it, replace its stored tokenade
-   * placeholders with their originals from tokenade's stash (`lcm import --provider claude --rebuild --expand-folds --yes`).
+   * On a Claude Code session: replace its stored tokenade placeholders with their originals from
+   * tokenade's stash (`lcm import --provider claude --rebuild --expand-folds --yes`). Implies `rebuild`,
+   * which the client leaves out: a daemon older than this flag would rebuild the session.
    */
   expand_folds?: boolean;
   /** Subagent attribution, carried from the transcript's `.meta.json` sidecar. */
@@ -366,6 +367,7 @@ export function createIngestHandler(
   return async (_req, res, body) => {
     const handlerStarted = performance.now();
     const input = JSON.parse(body || "{}") as IngestInput;
+    if (input.expand_folds === true) input.rebuild = true;
     const { session_id } = input;
 
     if (!session_id || !input.cwd) {
@@ -417,8 +419,8 @@ export function createIngestHandler(
       sendJson(res, 400, { error: "rebuild reads a transcript and takes no messages" });
       return;
     }
-    if (input.expand_folds === true && (input.rebuild !== true || source.client !== "claude")) {
-      sendJson(res, 400, { error: "expand_folds applies only with rebuild to a Claude Code session" });
+    if (input.expand_folds === true && source.client !== "claude") {
+      sendJson(res, 400, { error: "expand_folds applies only to a Claude Code session" });
       return;
     }
     const pid = projectId(cwd);

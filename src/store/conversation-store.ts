@@ -528,7 +528,9 @@ export class ConversationStore {
       this.db.exec("COMMIT");
       return rows.length + calls.length;
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      // SQLite may have ended the transaction itself (a full disk, an I/O error); a ROLLBACK
+      // would then throw in place of the cause.
+      try { this.db.exec("ROLLBACK"); } catch { /* already rolled back */ }
       throw error;
     }
   }
