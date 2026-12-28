@@ -1,4 +1,4 @@
-import { exit, stdout } from "node:process";
+import { stdout } from "node:process";
 import type { Command } from "commander";
 import { lcmHome } from "../lcm-home.js";
 import { createLcmPaths } from "../lcm-paths.js";
@@ -18,6 +18,7 @@ export function registerSensitiveCommand(program: Command): void {
       const paths = createLcmPaths(lcmHome());
       const r = await handleSensitive(args, process.cwd(), paths);
       if (r.stdout) stdout.write(r.stdout);
-      exit(r.exitCode);
+      // exitCode rather than exit(): a large report written to a pipe is flushed first.
+      process.exitCode = r.exitCode;
     });
 }

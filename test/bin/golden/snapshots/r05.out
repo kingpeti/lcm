@@ -8,11 +8,13 @@
     uninstall [--dry-run]  Remove hooks and MCP registration
 
   Runtime
-    daemon start|stop|restart  Manage the context daemon
-    status [--json]            Daemon status and project memory stats
-    doctor                     Diagnostics: daemon, hooks, MCP, summarizer
-    eval summarizer            Compare summarizers in a local JSON and HTML report
-    mcp                        Start the MCP server (stdio transport)
+    daemon start|stop|restart         Manage the context daemon
+    status [--json]                   Daemon status and project memory stats
+    doctor                            Diagnostics: daemon, hooks, MCP, summarizer
+    backup [--all] [--json]           Snapshot lcm databases into a new directory
+    verify [--all] [--full] [--json]  Read-only store integrity checks
+    eval summarizer                   Compare summarizers in a local JSON and HTML report
+    mcp                               Start the MCP server (stdio transport)
 
   Memory
     search <query> [--limit N]                                                                                                                         Search episodic and promoted memory
@@ -49,6 +51,7 @@
     sensitive remove <pattern>       Remove a redaction pattern
     sensitive test <text>            Test text against active patterns
     sensitive purge [--all] [--yes]  Purge all project data (stored memory and patterns)
+    sensitive scan [--all] [--json]  Count stored rows the active patterns would still change (read-only)
 
   Hooks (internal)
     codex-hook   Native Codex lifecycle — capture, restore, recall, and compact

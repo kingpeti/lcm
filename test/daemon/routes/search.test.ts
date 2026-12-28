@@ -1,13 +1,17 @@
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { createDaemon } from "../../../src/daemon/server.js";
 import { loadDaemonConfig } from "../../../src/daemon/config.js";
+import { closeLcmConnection, getLcmConnection } from "../../../src/db/connection.js";
 import { runLcmMigrations } from "../../../src/db/migration.js";
 import { PromotedStore } from "../../../src/db/promoted.js";
 import { projectDbPath, projectMetaPath } from "../../../src/daemon/project.js";
+import { openProject } from "../../../src/daemon/project-group.js";
+import { ConversationStore } from "../../../src/store/conversation-store.js";
 import { invalidateLanguagePacks } from "../../../src/store/language-pack.js";
 import { lcmHome } from "../../../src/lcm-home.js";
 import { createLcmPaths } from "../../../src/lcm-paths.js";
@@ -213,5 +217,52 @@ describe("POST /search", () => {
       expect(data.authorLanguage).toBe("pt-BR");
       expect(data.pivotLanguage).toBe("en");
     });
+  });
+});
+
+describe("POST /search episodic union across checkouts", () => {
+  /** A checkout of `remote` whose history holds one session with `content`. */
+  async function checkout(remote: string, sessionId: string, content: string): Promise<string> {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), "lossless-search-union-")));
+    tempDirs.push(cwd);
+    execFileSync("git", ["init", "-q"], { cwd, stdio: "ignore" });
+    execFileSync("git", ["remote", "add", "origin", remote], { cwd, stdio: "ignore" });
+    openProject(cwd, paths);
+    // The pooled connection's WAL journal keeps the migration sweep from taking seconds per checkout.
+    const dbPath = projectDbPath(cwd, paths);
+    const db = getLcmConnection(dbPath);
+    try {
+      runLcmMigrations(db);
+      const store = new ConversationStore(db);
+      const conversation = await store.getOrCreateConversation(sessionId);
+      await store.createMessage({ conversationId: conversation.conversationId, seq: 0, role: "user", content, tokenCount: 8 });
+    } finally { closeLcmConnection(dbPath); }
+    return cwd;
+  }
+
+  /** The checkouts the episodic hits came from, with the union switched as given. */
+  async function episodicSources(cwd: string, unionHistoryAcrossGroup: boolean): Promise<string[]> {
+    const config = loadDaemonConfig("/nonexistent", { search: { unionHistoryAcrossGroup } });
+    config.daemon.port = 0;
+    const daemon = await createDaemon(config);
+    try {
+      const res = await fetch(`http://127.0.0.1:${daemon.address().port}/search`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query: "fanout regression", cwd, layers: ["episodic"] }),
+      });
+      const data = await res.json() as { episodic: Array<{ project: { cwd: string } }>; errors?: string[] };
+      expect(data.errors).toBeUndefined();
+      return data.episodic.map((hit) => hit.project.cwd).sort();
+    } finally { await daemon.stop(); }
+  }
+
+  it("adds a sibling checkout's history only when search.unionHistoryAcrossGroup is on", async () => {
+    const remote = "https://github.com/lossless-claude/union-route-fixture.git";
+    const here = await checkout(remote, "here-session", "the fanout regression came back");
+    const sibling = await checkout(remote, "sibling-session", "a fanout regression in the worktree");
+    await checkout("https://github.com/lossless-claude/other-route-fixture.git", "other-session", "a fanout regression elsewhere");
+
+    expect(await episodicSources(here, false)).toEqual([here]);
+    expect(await episodicSources(here, true)).toEqual([here, sibling].sort());
   });
 });

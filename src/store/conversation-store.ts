@@ -5,6 +5,7 @@ import { CommitStore } from "./commit-store.js";
 import { ToolLessonStore } from "../promotion/tool-lessons.js";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { parseSqliteDate } from "../db/sqlite-date.js";
+import { reopenMessagesFtsBackfill } from "../db/migration.js";
 import { createHash, randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import {
@@ -594,6 +595,13 @@ export class ConversationStore {
     return row.compacted === 1 && row.untagged === 0;
   }
 
+  /** Whether {@link getOrCreateConversation} would write `attribution` onto this existing conversation. */
+  backfillsAttribution(
+    existing: ConversationRecord, attribution?: SubagentAttributionInput,
+  ): attribution is SubagentAttributionInput & { parentSessionId: string } {
+    return Boolean(attribution?.parentSessionId) && existing.parentSessionId === null;
+  }
+
   /**
    * Fills a still-null attribution on an already-created row — the row was
    * captured before its `.meta.json` sidecar existed, or before whichever
@@ -602,7 +610,7 @@ export class ConversationStore {
    * correctly attributed.
    */
   private backfillAttribution(existing: ConversationRecord, attribution?: SubagentAttributionInput): ConversationRecord {
-    if (!attribution?.parentSessionId || existing.parentSessionId !== null) {
+    if (!this.backfillsAttribution(existing, attribution)) {
       return existing;
     }
     this.db
@@ -866,6 +874,7 @@ export class ConversationStore {
         .run(messageId, content);
     } catch {
       // Full-text indexing is optional. Message persistence must still succeed.
+      reopenMessagesFtsBackfill(this.db, messageId);
     }
   }
 

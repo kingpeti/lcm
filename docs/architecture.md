@@ -286,7 +286,7 @@ The operations are shaped by what Episodic memory is asked to do:
 - **Find the conversation of a session** — `getOrCreateConversation` opens it on first capture and fills attribution in once a sidecar names a parent; `getOrOpenConversationAt` opens the one a clear starts; `getConversationBySessionId` answers the newest afterwards; `latestActiveConversation` is what a session that captured nothing yet is shown instead.
 - **Append a delta** — `createMessagesBulk` writes the messages past the stored count, `appendContextMessages` puts them at the end of the context, `createMessageParts` keeps their structure; `getMessageCount`, `getMaxSeq` and `getMessages` describe what is stored so the next delta starts after it, and `getSessionMessageCount` / `getSessionMessages` describe it across every conversation of a session. The session pair is what capture compares with a transcript, so it leaves out the event rows compaction writes itself (a message with a `compaction` part), which no transcript holds.
 - **Read the context window** — `getContextItems` for compaction's view of the whole list, `readContextWindow` for a restore's view of its end (the last N summaries and the last N user/assistant messages, with a plain-messages fallback for a conversation captured before context items were materialised), `getContextTokenCount` and `getDistinctDepthsInContext` for the compaction triggers.
-- **Replace a range with a summary** — `insertSummary`, `linkSummaryToMessages` / `linkSummaryToParents` for its lineage, then `replaceContextRangeWithSummary`; `resetConversationContext` undoes every summary of a conversation and rebuilds the context from its messages. `SessionCapture.rebuildTranscript` goes further for a Claude Code session: in one transaction it deletes the conversation's summaries, context items, messages and their full-text rows and the session's replay-ledger rows (`src/claude-rebuild.ts`), then captures the transcript from its first message into the same conversation row.
+- **Replace a range with a summary** — `publishSummary` inserts the summary, links its lineage (messages or parent summaries) and replaces the range in one transaction; compaction passes use it. `insertSummary`, `linkSummaryToMessages` / `linkSummaryToParents` and `replaceContextRangeWithSummary` remain as separate steps; `resetConversationContext` undoes every summary of a conversation and rebuilds the context from its messages. `SessionCapture.rebuildTranscript` goes further for a Claude Code session: in one transaction it deletes the conversation's summaries, context items, messages and their full-text rows and the session's replay-ledger rows (`src/claude-rebuild.ts`), then captures the transcript from its first message into the same conversation row.
 - **Read summaries** — by id, by conversation, deepest-first for a session's restore, newest-first across the project, or as a subtree under `lcm_expand`.
 - **Search** — `searchMessagesSync` / `searchSummariesSync`, full-text with a LIKE fallback, or regex.
 
@@ -394,6 +394,51 @@ before writing, and retains the guard in CLI children.
 Both `lcmHome` and `createLcmPaths` refuse that protected root and its descendants,
 including symlinked ancestors, while the guard is active.
 
+### Store verification
+
+`lcm verify` (`src/doctor/store-verify.ts`) checks the current project's store, or
+every store with `--all`. It opens each `db.sqlite` read-only, runs no migration,
+and reads every check from one read transaction. Under WAL that snapshot never
+blocks the daemon's writer, so it is safe while the daemon runs; a long `--full`
+run only delays WAL checkpoints until it ends. Compaction writes a summary and its
+source links in separate statements, so a snapshot taken between them shows that
+summary under D2 and C3; run again before acting on one. It is a CLI command only,
+never an MCP tool.
+
+| Check | Fails or warns on | Severity |
+|---|---|---|
+| S1 | `PRAGMA quick_check` (`integrity_check` with `--full`) problems | fail |
+| S2 | `PRAGMA foreign_key_check` rows | fail |
+| D1 | `summary_messages` or `summary_parents` links into another conversation | fail |
+| D2 | leaf summaries without source messages, condensed summaries without source summaries | fail |
+| D3 | `summary_parents` links whose source is not shallower than the summary | warn |
+| D4 | summaries that reach themselves through `summary_parents` | fail |
+| C1 | context items pointing at another conversation's message or summary | fail |
+| C2 | messages its context covers zero or several times (`countContextCoverage`) | fail |
+| C3 | orphan summaries (`getOrphanSummaryIds`, as `lcm doctor` reports) | warn |
+| F1 | `messages_fts`, `summaries_fts` or `promoted_fts` rows missing or without a source row | warn |
+| T1 | transcript cursors past the end of the same file (stat only, no transcript read) | warn |
+
+Lineage and context checks leave timeline conversations out, as their summaries cite
+other conversations. SQLite 3.44 and later check FTS5 indexes inside both pragmas; FTS5's
+own `'integrity-check'` command is a write, which a read-only connection refuses. On a
+runtime without FTS5, S1 warns `FTS index not checked` and F1 is skipped. A check whose
+tables a store lacks reports `skipped: schema lacks …`. T1 counts vanished and replaced
+transcripts without warning: capture re-reads a replaced transcript from the start, and
+a vanished one has nothing left to read.
+
+The warn checks cover states that lose no stored data. F1 finds messages missing from
+`messages_fts`, such as ones captured while the daemon ran on a runtime without FTS5: they
+stay out of full-text search until the migration's backfill indexes them, 500 per store
+open (a damaged index, which S1 reports, stops the backfill). C3 orphans are unreachable
+from context but kept, as `lcm doctor` reports them. D3 stays a warning because the
+legacy depth backfill (`backfillSummaryDepths`) assigns depths to existing rows.
+
+`--json` prints the report with per-check counts and timings. The exit code is 0 when
+every check passes or is skipped, 1 on any failure and 2 on warnings only. With no
+store to verify (the current project has none, or `--all` finds none, as under a
+mistyped `LCM_HOME`) it prints an error and exits 1, so a gate never passes unchecked.
+
 ## Compaction lifecycle
 
 ### Ingestion
@@ -468,7 +513,7 @@ Capture restores a marked row past the validated stored prefix from tokenade's s
 
 Hook operation evidence is separate from Capture: the project's events sidecar aggregates tool-capture and daemon pre-compaction outcomes by Session, harness, hook, operation, delivery or execution status, and reason. Individual failure codes are retained separately. Short-lived Claude Code command and Codex lifecycle hooks append bounded metadata to a local log without loading SQLite at startup. The Claude Code function module and OMP keep bounded local snapshots because their host adapters cannot use the sidecar write path when the daemon is unavailable; OMP forces its final shutdown snapshot. `lcm doctor -v` aggregates these sources; missing evidence never establishes that an expected hook did not run.
 
-What a transcript holds beyond what is stored is answered by one interface, the transcript source (`src/transcript-source.ts`), with an adapter per harness; `SessionCapture` is its only caller, so a route names the client and the session and never chooses how the file is read. Each adapter owns its own delta model and validation. Claude locates the transcript (the caller's path, or Claude Code's own location for the session) and resumes from a validated byte cursor. Claude, Codex and OMP share the asynchronous JSONL byte reader (`src/jsonl-transcript-reader.ts`) and the per-conversation checkpoint table (`codex_ingest_cursors`, `src/db/transcript-cursor.ts`); cursors and the messages they account for commit together. Claude's record decoder is the same one `parseTranscript` uses, including role tagging, tool content, message parts and filtering, so its cursor counts parsed messages rather than JSONL lines. Claude preserves capture of a valid final JSON record without a newline, including on `/compact`, but never consumes an incomplete one. Growth after an unterminated record forces a full recovery read. Codex and OMP defer live trailing records until a newline and accept valid unterminated records only during import. The reader yields while scanning large files. Codex validates its session metadata and verifies the stored prefix whenever it cannot resume, except for the proven paginated subagent rewrite below. A transcript an adapter refuses is a `TranscriptSourceError`, which `/ingest` and `/compact` answer with 400.
+What a transcript holds beyond what is stored is answered by one interface, the transcript source (`src/transcript-source.ts`), with an adapter per harness; `SessionCapture` is its only caller, so a route names the client and the session and never chooses how the file is read. Each adapter owns its own delta model and validation. Claude locates the transcript (the caller's path, or Claude Code's own location for the session) and resumes from a validated byte cursor. Claude, Codex and OMP share the asynchronous JSONL byte reader (`src/jsonl-transcript-reader.ts`) and the per-conversation checkpoint table (`codex_ingest_cursors`, `src/db/transcript-cursor.ts`); cursors and the messages they account for commit together. When a Claude cursor cannot resume, as after a tokenade fold rewrote the file through a rename, the full read compares only the stored rows whose transcript bytes changed: the reader hashes the consumed records on a 64 KiB line-aligned grid, saved with the cursor in `claude_transcript_chunks`, and a chunk whose bytes and message range are unchanged vouches for its rows while the cursor keeps its prefix fingerprint, which any change to stored rows clears. Claude's record decoder is the same one `parseTranscript` uses, including role tagging, tool content, message parts and filtering, so its cursor counts parsed messages rather than JSONL lines. Claude preserves capture of a valid final JSON record without a newline, including on `/compact`, but never consumes an incomplete one. Growth after an unterminated record forces a full recovery read. Codex and OMP defer live trailing records until a newline and accept valid unterminated records only during import. The reader yields while scanning large files. Codex validates its session metadata and verifies the stored prefix whenever it cannot resume, except for the proven paginated subagent rewrite below. A transcript an adapter refuses is a `TranscriptSourceError`, which `/ingest` and `/compact` answer with 400.
 
 The adapter's answer also carries model backfill for the session's tool-call events, so `/ingest` runs it after the response (before it for a caller that sets `backfill_before_reply`) without knowing which transcript format supplied it. Claude extracts tool-use ids and models while decoding the delta and stores those pairs in `claude_tool_use_models` in the capture transaction. Backfill looks up only ids on events still waiting for a model, including events recorded after their transcript bytes were captured or after a restart. It opens a separate read-only project connection because the capture connection may already be released; it never calls the full-file `extractToolUseModels` on this path. A full recovery replaces the model index, while an append adds only its new pairs.
 
@@ -520,13 +565,23 @@ not change that accounting. Capture can append messages while a model call relea
 the mutation lease; after replacement, the sweep adds only those new context items
 to its running total. Compaction event messages remain outside context.
 
+Before a pass publishes, it reads its chunk's ordinal range back and compares each
+item's ordinal, type and message or summary id with what it selected (a positional
+compare-and-swap). Appends land past the range and pass the check. Any other change,
+such as a worker purge or a writer that skips the session's compaction guard, discards
+the pass before its summary, links or full-text row exist, and stops the run without a
+retry; earlier passes stay. `/compact` logs `compact.source_changed` and answers
+`replayOutcome: "skipped"`, or `"partial"` when earlier passes were published, with
+`reason: "source-changed"`; replay records neither, so it retries the session. When a
+worker gate excluded the session meanwhile, the answer is `skipped` with
+`reason: "worker-excluded"` and no context is rendered.
+
 The engine yields to the event loop between leaf and condensed steps and every 64
-items during selection and source preparation. Source links and transactional
-ordinal resequencing use pages of at most 128 items and yield between pages.
-Context reads and the initial token count retain their single-statement snapshots.
-Resequencing restores nonnegative, ordered
-ordinals before each yield and commits the complete replacement atomically. The
-project mutation lease remains held during database work. Message event-column
+items during selection and source preparation. A pass publishes its summary, source
+links and range replacement in one synchronous transaction (`publishSummary`), so an
+interruption leaves all three or none of them; the pass's compaction event is written
+afterwards, best-effort. Context reads and the initial token count retain their
+single-statement snapshots. The project mutation lease remains held during database work. Message event-column
 presence is checked once per connection, including legacy read-only schemas, and
 message-by-id reads reuse a prepared statement.
 The 30,000-item timer regression enforces a maximum event-loop gap of 1,000 ms.
@@ -922,8 +977,9 @@ and summarizer instances using that name. Its HTTP adapters admit live before ba
 and background before timeline, FIFO within each class, and leave running requests to finish.
 `/compact` classifies PreCompact as live
 from `capture_required` or OMP's `precompact_verified`; SessionEnd (including the legacy
-hook fallback) and SessionStart catch-up send `work_class: "live"` because they also use
-`skip_ingest`. Other `skip_ingest` callers, including import replay and batch compact with
+hook fallback), SessionStart catch-up and the opt-in live leaf trigger
+(`compaction.liveLeafTrigger`, which also sends `force: false`) send `work_class: "live"`
+because they also use `skip_ingest`. Other `skip_ingest` callers, including import replay and batch compact with
 or without replay, are background.
 Direct compactions default to live. `SummarizeContext.workClass` carries that choice through
 the provider chain, retries and fallback to the OpenAI and Anthropic adapters and

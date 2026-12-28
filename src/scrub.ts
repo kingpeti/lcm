@@ -132,6 +132,8 @@ export interface ScrubCounts {
   builtIn: number;
   global: number;
   project: number;
+  /** For each redacted span, the index of the rule that won it; `ruleLabel` names it. */
+  rules: number[];
 }
 
 export class ScrubEngine {
@@ -237,7 +239,7 @@ export class ScrubEngine {
       offset += seg.length;
     }
 
-    if (taggedRanges.length === 0) return { text, gitleaks: 0, builtIn: 0, global: 0, project: 0 };
+    if (taggedRanges.length === 0) return { text, gitleaks: 0, builtIn: 0, global: 0, project: 0, rules: [] };
 
     // Sort by start position
     taggedRanges.sort((a, b) => a.range[0] - b.range[0]);
@@ -277,7 +279,20 @@ export class ScrubEngine {
       pos = e;
     }
     result += text.slice(pos);
-    return { text: result, gitleaks, builtIn, global, project };
+    return { text: result, gitleaks, builtIn, global, project, rules: merged.map((span) => span.idx) };
+  }
+
+  /**
+   * A report-safe name for a rule index: gitleaks rules by id, the others by their 1-based
+   * position in their `lcm sensitive list` section, because a user pattern can hold a literal secret.
+   */
+  ruleLabel(index: number): string {
+    if (index < this._gitleaksCount) return `gitleaks:${GITLEAKS_PATTERNS[index].id}`;
+    const native = index - this._gitleaksCount;
+    if (native < this._nativeCount) return `native:${native + 1}`;
+    const global = native - this._nativeCount;
+    if (global < this._globalPatternCount) return `global:${global + 1}`;
+    return `project:${global - this._globalPatternCount + 1}`;
   }
 
   /**

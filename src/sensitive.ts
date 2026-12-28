@@ -1,5 +1,5 @@
 import { readFile, writeFile, mkdir } from "node:fs/promises";
-import { rmSync, existsSync } from "node:fs";
+import { rmSync, existsSync, readdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 
 import { NATIVE_PATTERNS, ScrubEngine, readGitleaksSyncDate } from "./scrub.js";
@@ -7,6 +7,8 @@ import { GITLEAKS_PATTERNS } from "./generated-patterns.js";
 import { projectDir } from "./daemon/project.js";
 import { loadDaemonConfig } from "./daemon/config.js";
 import { createLcmPaths, type LcmPaths } from "./lcm-paths.js";
+import { backupsDir } from "./store-backup.js";
+import { sensitiveScan } from "./sensitive-scan.js";
 
 export async function handleSensitive(
   argv: string[],
@@ -37,11 +39,14 @@ export async function handleSensitive(
     case "purge": {
       return sensitivePurge(argv.slice(1), cwd, paths);
     }
+    case "scan": {
+      return sensitiveScan(argv.slice(1), cwd, resolvedConfigPath, paths);
+    }
     default: {
       return {
         exitCode: 1,
         stdout:
-          "Usage: lcm sensitive <list|add|remove|test|purge> [options]\n",
+          "Usage: lcm sensitive <list|add|remove|test|purge|scan> [options]\n",
       };
     }
   }
@@ -328,17 +333,26 @@ async function sensitivePurge(
       rmSync(allProjectsDir, { recursive: true, force: true });
       return {
         exitCode: 0,
-        stdout: `Purged all project data: ${allProjectsDir}\n`,
+        stdout: `Purged all project data: ${allProjectsDir}\n${backupNotice(paths)}`,
       };
     }
-    return { exitCode: 0, stdout: "No project data to purge.\n" };
+    return { exitCode: 0, stdout: `No project data to purge.\n${backupNotice(paths)}` };
   }
 
   // Current project only
   const pDir = projectDir(cwd, paths);
   if (existsSync(pDir)) {
     rmSync(pDir, { recursive: true, force: true });
-    return { exitCode: 0, stdout: `Purged project data: ${pDir}\n` };
+    return { exitCode: 0, stdout: `Purged project data: ${pDir}\n${backupNotice(paths)}` };
   }
-  return { exitCode: 0, stdout: "No project data to purge.\n" };
+  return { exitCode: 0, stdout: `No project data to purge.\n${backupNotice(paths)}` };
+}
+
+/** Purge never reaches `lcm backup` copies; the user must know they still hold the data. */
+function backupNotice(paths: LcmPaths): string {
+  const dir = backupsDir(paths);
+  const names = existsSync(dir) ? readdirSync(dir).sort() : [];
+  if (names.length === 0) return "";
+  return `Backups under ${dir} may still hold this data; delete them by hand if it must go:\n` +
+    names.map((name) => `  ${join(dir, name)}\n`).join("");
 }

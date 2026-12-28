@@ -177,6 +177,29 @@ export function registerDiagnosticsCommands(program: Command, deps: DiagnosticsC
       const failures = results.filter((r: { status: string }) => r.status === "fail");
       exit(failures.length > 0 ? 1 : 0);
     });
+
+  // ─── verify ────────────────────────────────────────────────────────────────
+  program
+    .command("verify")
+    .description("Read-only integrity checks of project stores")
+    .option("--all", "Verify every project store")
+    .option("--full", "Run integrity_check instead of quick_check")
+    .option("--json", "Output structured JSON")
+    .helpOption(false)
+    .option("-h, --help", "Show help")
+    .action(async (opts) => {
+      if (opts.help) await showHelpAndExit("verify");
+      const { formatVerifyReport, verifyExitCode, verifyStores } = await import("../doctor/store-verify.js");
+      let report: ReturnType<typeof verifyStores>;
+      try {
+        report = verifyStores(createLcmPaths(lcmHome()), { cwd: process.cwd(), all: Boolean(opts.all), full: Boolean(opts.full) });
+      } catch (error) {
+        fail(error instanceof Error ? error.message : String(error));
+      }
+      stdout.write(opts.json ? JSON.stringify(report, null, 2) + "\n" : formatVerifyReport(report));
+      // exitCode rather than exit(): a large report written to a pipe is flushed first.
+      process.exitCode = verifyExitCode(report);
+    });
 }
 
 export function registerDiagnoseCommand(program: Command): void {

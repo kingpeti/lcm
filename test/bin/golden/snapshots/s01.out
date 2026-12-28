@@ -1,1 +1,1 @@
-Usage: lcm sensitive <list|add|remove|test|purge> [options]
+Usage: lcm sensitive <list|add|remove|test|purge|scan> [options]

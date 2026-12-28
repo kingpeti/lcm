@@ -1,2 +1,5 @@
+# Check text out with LF on every platform: Git for Windows defaults to core.autocrlf=true, and a
+# marketplace install is a git checkout, so without this the installed plugin files differ by line ending.
+* text=auto eol=lf
 # bundle/ is a build artifact committed by version PRs (docs/releasing.md); diff it as bytes, not text.
 bundle/** binary

@@ -20,6 +20,7 @@ import { registerImportCommand, registerKnowledgeCommands } from "../src/cli/kno
 import { registerHelpCommand, registerUnknownCommandFallback } from "../src/cli/root.js";
 import { registerSetupCommands } from "../src/cli/setup.js";
 import { registerSensitiveCommand } from "../src/cli/sensitive.js";
+import { registerBackupCommand } from "../src/cli/backup.js";
 
 export { helpRequested } from "../src/cli/support.js";
 
@@ -118,6 +119,8 @@ async function main() {
   registerAgentWorkerCommands(program, { createDaemonClientOrExit });
 
   registerDiagnoseCommand(program);
+
+  registerBackupCommand(program);
 
   registerConnectorsCommands(program);
 

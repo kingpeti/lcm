@@ -194,6 +194,56 @@ describe("ScrubEngine.scrubWithCounts", () => {
     const text = "XUNIT_ABC ZEBRA_XYZ safe text";
     expect(engine.scrub(text)).toBe(engine.scrubWithCounts(text).text);
   });
+
+  it("names the rule behind each span without revealing a user pattern", () => {
+    const engine = new ScrubEngine(["XUNIT_[A-Z]+"], ["ZEBRA_[A-Z]+", "OKAPI_[A-Z]+"]);
+    const result = engine.scrubWithCounts("OKAPI_A XUNIT_B Bearer word ghp_" + "A".repeat(36));
+    const labels = result.rules.map((rule) => engine.ruleLabel(rule));
+    // native:6 is the sixth [native] line of `lcm sensitive list`.
+    expect(labels.slice(0, 3)).toEqual(["project:2", "global:1", "native:6"]);
+    expect(labels[3]).toMatch(/^gitleaks:[a-z0-9-]+$/);
+  });
+});
+
+describe("ScrubEngine idempotence", () => {
+  // The PEM header rule cannot cross a newline, so a first-pass match that swallows one joins
+  // header and trailer for the second pass. Pinned so a fix to scrub shows up here.
+  it("settles a PEM header joined by an earlier redaction only on a second pass", () => {
+    const engine = new ScrubEngine([], []);
+    const once = engine.scrubWithCounts("-----BEGIN password\n:x KEY-----");
+    const twice = engine.scrubWithCounts(once.text);
+    expect(once.rules.map((rule) => engine.ruleLabel(rule))).toEqual(["native:7"]);
+    expect(twice.rules.map((rule) => engine.ruleLabel(rule))).toEqual(["native:5"]);
+    expect(engine.scrub(twice.text)).toBe(twice.text);
+  });
+
+  // Stored text was scrubbed once; re-checks rely on a second pass changing nothing.
+  it("reaches a fixpoint in one pass under the built-in rules, except for that PEM header", () => {
+    const engine = new ScrubEngine([], []);
+    const fragments = [
+      "sk-" + "a1".repeat(12), "ghp_" + "A".repeat(36), "AKIA" + "B".repeat(16), "SK" + "0".repeat(32),
+      "npm_" + "n".repeat(30), "AIza" + "x".repeat(35), "xoxb-1-2", "eyJhbGciOi.eyJzdWIi.c2ln", "postgres://u:p@h",
+      "-----BEGIN RSA KEY-----", "-----BEGIN ", " KEY-----", "Bearer ", "Password", "password", "client_secret",
+      "access_token", "api_key", "token", "secret", "[REDACTED]", ": ", "=", " ", "\n", "\"", "'", ".", "@", "/", "_", "-",
+    ];
+    // mulberry32: unlike the low bits of a power-of-two LCG, which cycle within 32 draws, every
+    // output bit depends on the whole state.
+    let state = 1;
+    const draw = (limit: number): number => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let mixed = Math.imul(state ^ (state >>> 15), state | 1);
+      mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
+      return Math.floor((((mixed ^ (mixed >>> 14)) >>> 0) / 2 ** 32) * limit);
+    };
+    for (let round = 0; round < 3000; round++) {
+      let text = "";
+      for (let part = 1 + draw(12); part > 0; part--) text += fragments[draw(fragments.length)];
+      const once = engine.scrub(text);
+      const twice = engine.scrubWithCounts(once);
+      if (twice.text === once) continue;
+      expect(new Set(twice.rules.map((rule) => engine.ruleLabel(rule))), JSON.stringify(text)).toEqual(new Set(["native:5"]));
+    }
+  });
 });
 
 describe("ScrubEngine.loadProjectPatterns", () => {

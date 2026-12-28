@@ -23,8 +23,26 @@ export interface CompactionResult {
   createdSummaryIds?: string[];
   /** Whether condensation was performed */
   condensed: boolean;
+  /** Leaf passes this run made, a pass discarded because its source changed included. */
+  leafPasses: number;
+  /** Condensed passes this run made, a pass discarded because its source changed included. */
+  condensedPasses: number;
   /** Escalation level used: "normal" | "aggressive" | "fallback" */
   level?: CompactionLevel;
+  /** A pass's source changed while its model ran: that pass was discarded and the run stopped. */
+  sourceChanged?: boolean;
+}
+
+/**
+ * The model runs with the project mutation lease released, so a writer that skips the
+ * session's compaction guard can change a chunk meanwhile. Publishing over it would cite
+ * rows that are gone or drop that writer's items; the pass is discarded instead.
+ */
+export class CompactionSourceChangedError extends Error {
+  constructor() {
+    super("Compaction source changed while it was summarized");
+    this.name = "CompactionSourceChangedError";
+  }
 }
 
 export interface CompactionConfig {
@@ -50,10 +68,13 @@ export interface CompactionConfig {
   scrubber?: ScrubEngine;
   /**
    * Called when the engine throws away the summarizer's latest answer instead of
-   * persisting it: before asking again aggressively, and before the deterministic
-   * truncation. Lets a caller attribute the stored summary to the answer it came from.
+   * persisting it: before asking again aggressively, before the deterministic
+   * truncation, and once per kept answer of a pass whose source changed. Lets a caller
+   * attribute the stored summary to the answer it came from.
    */
   onAnswerDiscarded?: () => void;
+  /** Called as each pass starts its model call, so a caller keeps the count when a later pass throws. */
+  onPassStarted?: (kind: "leaf" | "condensed") => void;
 }
 
 /** Token budget the `/compact` route compacts against. */
@@ -121,6 +142,9 @@ function highestLevel(a: CompactionLevel, b: CompactionLevel): CompactionLevel {
 type LeafChunkSelection = {
   items: ContextItemRecord[];
 };
+/** The raw messages a leaf chunk holds so far, and their tokens. */
+type LeafChunkFill = { messages: number; tokens: number };
+const EMPTY_LEAF_CHUNK: LeafChunkFill = { messages: 0, tokens: 0 };
 type CondensedChunkSelection = {
   items: ContextItemRecord[];
   summaryTokens: number;
@@ -135,6 +159,23 @@ type CondensedPhaseCandidate = {
 /** Estimate token count from character length (~4 chars per token). */
 function estimateTokens(content: string): number {
   return Math.ceil(content.length / 4);
+}
+
+/**
+ * Places the next raw message outside the fresh tail, oldest first: a message that would
+ * take a non-empty chunk past `threshold` starts the next chunk, and a chunk that reaches
+ * `threshold` is full. The leaf pass's chunk selection and the PreCompact estimate's chunk
+ * count both place messages through this, so the count is the chunks the leaf passes take.
+ */
+function placeInLeafChunk(
+  fill: LeafChunkFill,
+  messageTokens: number,
+  threshold: number,
+): { fill: LeafChunkFill; startsChunk: boolean; full: boolean } {
+  const startsChunk = fill.messages === 0 || fill.tokens + messageTokens > threshold;
+  const before = startsChunk ? EMPTY_LEAF_CHUNK : fill;
+  const tokens = before.tokens + messageTokens;
+  return { fill: { messages: before.messages + 1, tokens }, startsChunk, full: tokens >= threshold };
 }
 
 /** An exhausted chain containing a cut can still converge on smaller source chunks. */
@@ -211,6 +252,14 @@ const CONDENSED_MIN_INPUT_RATIO = 0.1;
 const COMPACTION_YIELD_EVERY = 64;
 const timestampFormatters = new Map<string, Intl.DateTimeFormat>();
 
+/** A pass whose source changed resolves to null; every other failure still rejects. */
+function unlessSourceChanged<T>(pass: Promise<T>): Promise<T | null> {
+  return pass.catch((error: unknown) => {
+    if (error instanceof CompactionSourceChangedError) return null;
+    throw error;
+  });
+}
+
 function dedupeOrderedIds(ids: Iterable<string>): string[] {
   const seen = new Set<string>();
   const ordered: string[] = [];
@@ -251,7 +300,7 @@ export class CompactionEngine {
   }): Promise<CompactionResult> {
     const { conversationId, tokenBudget, summarize, force } = input;
     if (this.conversationStore.isWorkerExcluded(conversationId)) {
-      return { actionTaken: false, tokensBefore: 0, tokensAfter: 0, condensed: false };
+      return { actionTaken: false, tokensBefore: 0, tokensAfter: 0, condensed: false, leafPasses: 0, condensedPasses: 0 };
     }
 
     const tokensBefore = await this.summaryStore.getContextTokenCount(conversationId);
@@ -264,6 +313,8 @@ export class CompactionEngine {
         tokensBefore,
         tokensAfter: tokensBefore,
         condensed: false,
+        leafPasses: 0,
+        condensedPasses: 0,
       };
     }
 
@@ -274,11 +325,18 @@ export class CompactionEngine {
         tokensBefore,
         tokensAfter: tokensBefore,
         condensed: false,
+        leafPasses: 0,
+        condensedPasses: 0,
       };
     }
 
     let actionTaken = false;
     let condensed = false;
+    // A changed source stops the run without a retry: another model call would spend the
+    // caller's budget, and the next trigger takes the backlog.
+    let sourceChanged = false;
+    let leafPasses = 0;
+    let condensedPasses = 0;
     let createdSummaryId: string | undefined;
     const createdSummaryIds: string[] = [];
     let level: CompactionLevel | undefined;
@@ -319,12 +377,19 @@ export class CompactionEngine {
       }
 
       const passTokensBefore = contextTokens;
-      const leafResult = await this.leafPass(
+      // Counted before the call: a pass discarded for a changed source spent its model call too.
+      leafPasses += 1;
+      this.config.onPassStarted?.("leaf");
+      const leafResult = await unlessSourceChanged(this.leafPass(
         conversationId,
         leafChunk.items,
         summarize,
         previousSummaryContent,
-      );
+      ));
+      if (!leafResult) {
+        sourceChanged = true;
+        break;
+      }
       const passTokensAfter = await updateTokens(leafResult, leafChunk.items);
       await this.persistCompactionEvents({
         conversationId,
@@ -348,7 +413,7 @@ export class CompactionEngine {
     }
 
     // Phase 2: depth-aware condensed passes, always processing shallowest depth first.
-    while (true) {
+    while (!sourceChanged) {
       await yieldToEventLoop();
       this.config.signal?.throwIfAborted();
       const candidate = await this.selectShallowestCondensationCandidate({
@@ -359,12 +424,18 @@ export class CompactionEngine {
       }
 
       const passTokensBefore = contextTokens;
-      const condenseResult = await this.condensedPass(
+      condensedPasses += 1;
+      this.config.onPassStarted?.("condensed");
+      const condenseResult = await unlessSourceChanged(this.condensedPass(
         conversationId,
         candidate.chunk.items,
         candidate.targetDepth,
         summarize,
-      );
+      ));
+      if (!condenseResult) {
+        sourceChanged = true;
+        break;
+      }
       const passTokensAfter = await updateTokens(condenseResult, candidate.chunk.items);
       await this.persistCompactionEvents({
         conversationId,
@@ -387,7 +458,8 @@ export class CompactionEngine {
       previousTokens = passTokensAfter;
     }
 
-    const tokensAfter = contextTokens;
+    // The running total follows appends only; it cannot follow another writer's change.
+    const tokensAfter = sourceChanged ? await this.summaryStore.getContextTokenCount(conversationId) : contextTokens;
 
     return {
       actionTaken,
@@ -396,7 +468,10 @@ export class CompactionEngine {
       createdSummaryId,
       createdSummaryIds,
       condensed,
+      leafPasses,
+      condensedPasses,
       level,
+      ...(sourceChanged ? { sourceChanged } : {}),
     };
   }
 
@@ -406,19 +481,22 @@ export class CompactionEngine {
    * Evaluate whether the raw-message leaf trigger is active.
    *
    * Counts message tokens outside the protected fresh tail and compares against
-   * `leafChunkTokens`.
+   * `leafChunkTokens`. `leafChunks` is the leaf passes a forced compact() makes over
+   * that backlog when nothing is appended meanwhile and every pass shrinks the context.
    */
-  private async evaluateLeafTrigger(conversationId: number): Promise<{
+  async evaluateLeafTrigger(conversationId: number): Promise<{
     shouldCompact: boolean;
     rawTokensOutsideTail: number;
     threshold: number;
+    leafChunks: number;
   }> {
-    const rawTokensOutsideTail = await this.countRawTokensOutsideFreshTail(conversationId);
     const threshold = this.resolveLeafChunkTokens();
+    const { rawTokens: rawTokensOutsideTail, leafChunks } = await this.countRawTokensOutsideFreshTail(conversationId, threshold);
     return {
       shouldCompact: rawTokensOutsideTail >= threshold,
       rawTokensOutsideTail,
       threshold,
+      leafChunks,
     };
   }
 
@@ -497,11 +575,16 @@ export class CompactionEngine {
     return total;
   }
 
-  /** Sum raw message tokens outside the protected fresh tail. */
-  private async countRawTokensOutsideFreshTail(conversationId: number): Promise<number> {
+  /** Sum raw message tokens outside the protected fresh tail, and count the leaf chunks they form. */
+  private async countRawTokensOutsideFreshTail(
+    conversationId: number,
+    threshold: number,
+  ): Promise<{ rawTokens: number; leafChunks: number }> {
     const contextItems = await this.summaryStore.getContextItems(conversationId);
     const freshTailOrdinal = this.resolveFreshTailOrdinal(contextItems);
     let rawTokens = 0;
+    let leafChunks = 0;
+    let fill = EMPTY_LEAF_CHUNK;
 
     let processed = 0;
     for (const item of contextItems) {
@@ -510,12 +593,18 @@ export class CompactionEngine {
         break;
       }
       if (item.itemType !== "message" || item.messageId == null) {
+        // A summary ends the chunk, as it ends selectOldestLeafChunk's.
+        fill = EMPTY_LEAF_CHUNK;
         continue;
       }
-      rawTokens += await this.getMessageTokenCount(item.messageId);
+      const messageTokens = await this.getMessageTokenCount(item.messageId);
+      rawTokens += messageTokens;
+      const placed = placeInLeafChunk(fill, messageTokens, threshold);
+      if (placed.startsChunk) leafChunks += 1;
+      fill = placed.full ? EMPTY_LEAF_CHUNK : placed.fill;
     }
 
-    return rawTokens;
+    return { rawTokens, leafChunks };
   }
 
   /**
@@ -530,7 +619,7 @@ export class CompactionEngine {
     const threshold = this.resolveLeafChunkTokens();
 
     const chunk: ContextItemRecord[] = [];
-    let chunkTokens = 0;
+    let fill = EMPTY_LEAF_CHUNK;
     let started = false;
     let processed = 0;
     for (const item of contextItems) {
@@ -551,14 +640,14 @@ export class CompactionEngine {
       if (item.messageId == null) {
         continue;
       }
-      const messageTokens = await this.getMessageTokenCount(item.messageId);
-      if (chunk.length > 0 && chunkTokens + messageTokens > threshold) {
+      const placed = placeInLeafChunk(fill, await this.getMessageTokenCount(item.messageId), threshold);
+      if (placed.startsChunk && chunk.length > 0) {
         break;
       }
 
       chunk.push(item);
-      chunkTokens += messageTokens;
-      if (chunkTokens >= threshold) {
+      fill = placed.fill;
+      if (placed.full) {
         break;
       }
     }
@@ -909,6 +998,31 @@ export class CompactionEngine {
     return { content, level: highestLevel(left.level, right.level), keptAnswers };
   }
 
+  /**
+   * Positional compare-and-swap before a pass publishes: the chunk's ordinal range must
+   * still hold exactly the items it was selected as. The daemon releases its mutation
+   * lease only around model calls, so from this check through the replacement no other
+   * in-process writer runs; the paged links need no transaction around them.
+   */
+  private async assertSourceUnchanged(
+    conversationId: number,
+    items: ContextItemRecord[],
+    keptAnswers: number,
+  ): Promise<void> {
+    // Selection walks context items in ordinal order, so the ends bound the range.
+    const current = await this.summaryStore.getContextRange(
+      conversationId, items[0].ordinal, items[items.length - 1].ordinal,
+    );
+    const unchanged = current.length === items.length && current.every((item, index) => {
+      const selected = items[index];
+      return item.ordinal === selected.ordinal && item.itemType === selected.itemType &&
+        item.messageId === selected.messageId && item.summaryId === selected.summaryId;
+    });
+    if (unchanged) return;
+    for (let i = 0; i < keptAnswers; i++) this.config.onAnswerDiscarded?.();
+    throw new CompactionSourceChangedError();
+  }
+
   // ── Private: Leaf Pass ───────────────────────────────────────────────────
 
   /**
@@ -964,50 +1078,42 @@ export class CompactionEngine {
 
     // Persist the leaf summary
     this.config.signal?.throwIfAborted();
+    await this.assertSourceUnchanged(conversationId, messageItems, summary.keptAnswers);
     const summaryId = generateSummaryId(summary.content);
     const tokenCount = estimateTokens(summary.content);
     const dated = messageContents.filter(message => message.eventAt);
     const bounds = dated.length ? dated : messageContents;
+    const ordinals = messageItems.map((item) => item.ordinal);
 
-    await this.summaryStore.insertSummary({
-      summaryId,
-      conversationId,
-      kind: "leaf",
-      hasEventTime: dated.length > 0,
-      depth: 0,
-      content: summary.content,
-      tokenCount,
-      fileIds,
-      earliestAt:
-        bounds.length > 0
-          ? new Date(Math.min(...bounds.map((message) => message.createdAt.getTime())))
-          : undefined,
-      latestAt:
-        bounds.length > 0
-          ? new Date(Math.max(...bounds.map((message) => message.createdAt.getTime())))
-          : undefined,
-      descendantCount: 0,
-      descendantTokenCount: 0,
-      sourceMessageTokenCount: messageContents.reduce(
-        (sum, message) => sum + Math.max(0, Math.floor(message.tokenCount)),
-        0,
-      ),
-    });
-
-    // Link to source messages
-    const messageIds = messageContents.map((m) => m.messageId);
-    await this.summaryStore.linkSummaryToMessages(summaryId, messageIds);
-
-    // Replace the message range in context with the new summary
-    const ordinals = messageItems.map((ci) => ci.ordinal);
-    const startOrdinal = Math.min(...ordinals);
-    const endOrdinal = Math.max(...ordinals);
-
-    await this.summaryStore.replaceContextRangeWithSummary({
-      conversationId,
-      startOrdinal,
-      endOrdinal,
-      summaryId,
+    // One transaction with its links and the range it replaces: never an orphan summary.
+    await this.summaryStore.publishSummary({
+      summary: {
+        summaryId,
+        conversationId,
+        kind: "leaf",
+        hasEventTime: dated.length > 0,
+        depth: 0,
+        content: summary.content,
+        tokenCount,
+        fileIds,
+        earliestAt:
+          bounds.length > 0
+            ? new Date(Math.min(...bounds.map((message) => message.createdAt.getTime())))
+            : undefined,
+        latestAt:
+          bounds.length > 0
+            ? new Date(Math.max(...bounds.map((message) => message.createdAt.getTime())))
+            : undefined,
+        descendantCount: 0,
+        descendantTokenCount: 0,
+        sourceMessageTokenCount: messageContents.reduce(
+          (sum, message) => sum + Math.max(0, Math.floor(message.tokenCount)),
+          0,
+        ),
+      },
+      messageIds: messageContents.map((message) => message.messageId),
+      startOrdinal: Math.min(...ordinals),
+      endOrdinal: Math.max(...ordinals),
     });
 
     return { summaryId, level: summary.level, content: summary.content, tokenDelta: tokenCount - replacedTokens };
@@ -1070,76 +1176,67 @@ export class CompactionEngine {
 
     // Persist the condensed summary
     this.config.signal?.throwIfAborted();
+    await this.assertSourceUnchanged(conversationId, summaryItems, condensed.keptAnswers);
     const summaryId = generateSummaryId(condensed.content);
     const tokenCount = estimateTokens(condensed.content);
     const knownBounds = this.summaryStore.getSourceEventTimeBounds(summaryRecords.map(summary => summary.summaryId));
+    const ordinals = summaryItems.map((item) => item.ordinal);
 
-    await this.summaryStore.insertSummary({
-      summaryId,
-      conversationId,
-      kind: "condensed",
-      hasEventTime: knownBounds !== null,
-      depth: targetDepth + 1,
-      content: condensed.content,
-      tokenCount,
-      fileIds,
-      earliestAt:
-        knownBounds?.earliestAt ?? (summaryRecords.length > 0
-          ? new Date(
-              Math.min(
-                ...summaryRecords.map((summary) =>
-                  (summary.earliestAt ?? summary.createdAt).getTime(),
+    await this.summaryStore.publishSummary({
+      summary: {
+        summaryId,
+        conversationId,
+        kind: "condensed",
+        hasEventTime: knownBounds !== null,
+        depth: targetDepth + 1,
+        content: condensed.content,
+        tokenCount,
+        fileIds,
+        earliestAt:
+          knownBounds?.earliestAt ?? (summaryRecords.length > 0
+            ? new Date(
+                Math.min(
+                  ...summaryRecords.map((summary) =>
+                    (summary.earliestAt ?? summary.createdAt).getTime(),
+                  ),
                 ),
-              ),
-            )
-          : undefined),
-      latestAt:
-        knownBounds?.latestAt ?? (summaryRecords.length > 0
-          ? new Date(
-              Math.max(
-                ...summaryRecords.map((summary) => (summary.latestAt ?? summary.createdAt).getTime()),
-              ),
-            )
-          : undefined),
-      descendantCount: summaryRecords.reduce((count, summary) => {
-        const childDescendants =
-          typeof summary.descendantCount === "number" && Number.isFinite(summary.descendantCount)
-            ? Math.max(0, Math.floor(summary.descendantCount))
-            : 0;
-        return count + childDescendants + 1;
-      }, 0),
-      descendantTokenCount: summaryRecords.reduce((count, summary) => {
-        const childDescendantTokens =
-          typeof summary.descendantTokenCount === "number" &&
-          Number.isFinite(summary.descendantTokenCount)
-            ? Math.max(0, Math.floor(summary.descendantTokenCount))
-            : 0;
-        return count + Math.max(0, Math.floor(summary.tokenCount)) + childDescendantTokens;
-      }, 0),
-      sourceMessageTokenCount: summaryRecords.reduce((count, summary) => {
-        const sourceTokens =
-          typeof summary.sourceMessageTokenCount === "number" &&
-          Number.isFinite(summary.sourceMessageTokenCount)
-            ? Math.max(0, Math.floor(summary.sourceMessageTokenCount))
-            : 0;
-        return count + sourceTokens;
-      }, 0),
-    });
-
-    // Link to parent summaries
-    const parentSummaryIds = summaryRecords.map((s) => s.summaryId);
-    await this.summaryStore.linkSummaryToParents(summaryId, parentSummaryIds);
-
-    // Replace all summary items in context with the condensed summary
-    const ordinals = summaryItems.map((ci) => ci.ordinal);
-    const startOrdinal = Math.min(...ordinals);
-    const endOrdinal = Math.max(...ordinals);
-
-    await this.summaryStore.replaceContextRangeWithSummary({
-      conversationId,
-      startOrdinal,
-      endOrdinal,
-      summaryId,
+              )
+            : undefined),
+        latestAt:
+          knownBounds?.latestAt ?? (summaryRecords.length > 0
+            ? new Date(
+                Math.max(
+                  ...summaryRecords.map((summary) => (summary.latestAt ?? summary.createdAt).getTime()),
+                ),
+              )
+            : undefined),
+        descendantCount: summaryRecords.reduce((count, summary) => {
+          const childDescendants =
+            typeof summary.descendantCount === "number" && Number.isFinite(summary.descendantCount)
+              ? Math.max(0, Math.floor(summary.descendantCount))
+              : 0;
+          return count + childDescendants + 1;
+        }, 0),
+        descendantTokenCount: summaryRecords.reduce((count, summary) => {
+          const childDescendantTokens =
+            typeof summary.descendantTokenCount === "number" &&
+            Number.isFinite(summary.descendantTokenCount)
+              ? Math.max(0, Math.floor(summary.descendantTokenCount))
+              : 0;
+          return count + Math.max(0, Math.floor(summary.tokenCount)) + childDescendantTokens;
+        }, 0),
+        sourceMessageTokenCount: summaryRecords.reduce((count, summary) => {
+          const sourceTokens =
+            typeof summary.sourceMessageTokenCount === "number" &&
+            Number.isFinite(summary.sourceMessageTokenCount)
+              ? Math.max(0, Math.floor(summary.sourceMessageTokenCount))
+              : 0;
+          return count + sourceTokens;
+        }, 0),
+      },
+      parentSummaryIds: summaryRecords.map((summary) => summary.summaryId),
+      startOrdinal: Math.min(...ordinals),
+      endOrdinal: Math.max(...ordinals),
     });
 
     return { summaryId, level: condensed.level, tokenDelta: tokenCount - summaryRecords.reduce((sum, source) => sum + source.tokenCount, 0) };

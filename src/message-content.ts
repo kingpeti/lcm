@@ -50,17 +50,24 @@ export function tokenadeFold(value: string): { head?: string; hash?: string } | 
 export function compareStoredMessageContent(
   stored: string, current: string, scrub: (text: string) => string, elided = false,
 ): "full" | "cut" | "elided" | undefined {
-  // Scrubbing is the expensive part; identical text needs none.
+  // Scrubbing is the expensive part; identical text needs none, and a row exactly as capture
+  // stores `current` today needs only `current` scrubbed.
   if (stored === current || stored === normalizeMessageContent(current)) return "full";
-  const storedNow = normalizeMessageContent(scrub(stored));
   const currentNow = normalizeMessageContent(scrub(current));
-  if (storedNow === currentNow) return "full";
+  if (stored === currentNow) return "full";
   const fold = elided ? current.search(TOKENADE_FOLDS) : -1;
+  const nul = current.indexOf("\u0000");
+  const cutBeforeFold = nul !== -1 && (fold === -1 || nul < fold);
+  // A folded row's stored original is the large text tokenade hid. When it already holds the text
+  // around each placeholder as scrubbed today, it is what capture stores now and needs no scrub
+  // itself; only a stored row redacted under other rules falls through to `storedNow`.
+  if (fold !== -1 && !cutBeforeFold && matchesUnderElision(stored, current, scrub)) return "elided";
+  const storedNow = normalizeMessageContent(scrub(stored));
+  if (storedNow === currentNow) return "full";
   // A cut row is checked before the redaction allowance: a redaction marker can absorb the
   // text after the NUL, which would pass a cut row off as whole and leave it unrepaired. Text
   // cut before the first placeholder holds none for a marker to stand for.
-  const nul = current.indexOf("\u0000");
-  if (nul !== -1 && (fold === -1 || nul < fold)) {
+  if (cutBeforeFold) {
     const prefix = normalizeMessageContent(scrub(current.slice(0, nul)));
     if (storedNow === prefix || matchesUnderRedaction(storedNow, prefix)) return "cut";
   }

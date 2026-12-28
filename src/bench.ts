@@ -617,7 +617,7 @@ export async function buildBench(
 
 // ── run ──────────────────────────────────────────────────────────────────────
 
-type QueryOutcome = {
+export type QueryOutcome = {
   id: string;
   question: string;
   expectedSessionIds: string[];
@@ -804,10 +804,15 @@ type ReportInput = {
   baselineWarning?: string;
 };
 
+/** Exported so a paired comparison of two runs measures p95 exactly as the report does. */
+export function p95LatencyMs(outcomes: ReadonlyArray<Pick<QueryOutcome, "latencyMs">>): number {
+  const latencies = outcomes.map((outcome) => outcome.latencyMs).sort((left, right) => left - right);
+  const p95 = latencies[Math.min(latencies.length - 1, Math.ceil(latencies.length * 0.95) - 1)] ?? 0;
+  return Math.round(p95 * 10) / 10;
+}
+
 function buildReport({ file, bench, outcomes, k, baseline, baselineWarning }: ReportInput) {
   const total = outcomes.length;
-  const latencies = outcomes.map((o) => o.latencyMs).sort((a, b) => a - b);
-  const p95 = latencies[Math.min(latencies.length - 1, Math.ceil(latencies.length * 0.95) - 1)] ?? 0;
   return {
     file,
     metric: "labelled-session hit rate",
@@ -822,7 +827,7 @@ function buildReport({ file, bench, outcomes, k, baseline, baselineWarning }: Re
     searchHitRate: outcomes.filter((o) => o.searchHit).length / total,
     grepHitRate: outcomes.filter((o) => o.grepHit).length / total,
     emptyRate: outcomes.filter((o) => o.empty).length / total,
-    p95LatencyMs: Math.round(p95 * 10) / 10,
+    p95LatencyMs: p95LatencyMs(outcomes),
     misses: outcomes
       .filter((o) => !o.searchHit)
       .map((o) => ({ id: o.id, question: o.question, expected: o.expectedSessionIds, got: o.searchTopK })),

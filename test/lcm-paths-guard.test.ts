@@ -150,6 +150,7 @@ function callsLcmHome(file: string): boolean {
 const LCM_HOME_ALLOWLIST: Record<string, string> = {
   // Composition roots: one resolution, at an entry point.
   "bin/lcm.ts": "composition root: the CLI entry point",
+  "src/cli/backup.ts": "composition root: the `lcm backup` command",
   "src/cli/compact.ts": "composition root: the `lcm compact` command",
   "src/cli/daemon.ts": "composition root: the `lcm daemon` commands",
   "src/cli/diagnostics.ts": "composition root: the `lcm doctor`/`lcm diagnose` commands",

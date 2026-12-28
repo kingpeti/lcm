@@ -34,12 +34,17 @@ function writeJsonPreservingStyle(path, mutate) {
   writeFileSync(path, JSON.stringify(manifest, null, indent) + trailingNewline);
 }
 
+// A plugin-only release `<version>-kp.<n>` (see check-manifest.mjs) keeps its suffix:
+// writing the bare package version would pin the github ref to v<version>, which on a
+// fork can be a tag inherited from upstream, so the plugin would install upstream's bytes.
 function syncVersions(root, version) {
   const pluginPath = join(root, ".claude-plugin", "plugin.json");
   const marketplacePath = join(root, ".claude-plugin", "marketplace.json");
+  let pluginVersion = version;
 
   writeJsonPreservingStyle(pluginPath, (manifest) => {
-    manifest.version = version;
+    pluginVersion = `${version}${String(manifest.version ?? "").match(/-kp\.\d+$/)?.[0] ?? ""}`;
+    manifest.version = pluginVersion;
   });
 
   writeJsonPreservingStyle(marketplacePath, (manifest) => {
@@ -47,13 +52,13 @@ function syncVersions(root, version) {
       throw new Error(`${marketplacePath} has no plugins[0] to write a version onto.`);
     }
     for (const entry of manifest.plugins) {
-      entry.version = version;
-      if (entry.source?.source === "github") entry.source.ref = `v${version}`;
+      entry.version = pluginVersion;
+      if (entry.source?.source === "github") entry.source.ref = `v${pluginVersion}`;
       if (entry.source?.source === "npm") entry.source.version = version;
     }
   });
 
-  return { pluginPath, marketplacePath };
+  return { pluginPath, marketplacePath, pluginVersion };
 }
 
 function isMain() {
@@ -63,8 +68,8 @@ function isMain() {
 if (isMain()) {
   const root = process.argv[2] ?? process.cwd();
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-  const { pluginPath, marketplacePath } = syncVersions(root, pkg.version);
-  console.log(`sync-versions: set ${pluginPath} and ${marketplacePath} to ${pkg.version}`);
+  const { pluginPath, marketplacePath, pluginVersion } = syncVersions(root, pkg.version);
+  console.log(`sync-versions: set ${pluginPath} and ${marketplacePath} to ${pluginVersion}`);
 }
 
 export { syncVersions };

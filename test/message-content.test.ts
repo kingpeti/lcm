@@ -16,6 +16,13 @@ describe("compareStoredMessageContent", () => {
   it("keeps the removed-pattern allowance for text without a NUL", () => {
     expect(compareStoredMessageContent("token [REDACTED] end", "token abc123 end", (text) => text)).toBe("full");
   });
+
+  it("scrubs only the transcript row when the stored row is what capture stores from it", () => {
+    const scrubbed: string[] = [];
+    const scrub = (text: string) => { scrubbed.push(text); return scrubKeys(text); };
+    expect(compareStoredMessageContent("key [REDACTED]�tail", "key sk-abc\u0000tail", scrub)).toBe("full");
+    expect(scrubbed).toEqual(["key sk-abc\u0000tail"]);
+  });
 });
 
 
@@ -31,6 +38,18 @@ describe("compareStoredMessageContent with tokenade's cold-resume placeholders",
 
   it("matches a stored tool output tokenade folded whole", () => {
     expect(compare(output(400), fold(400), identity)).toBe("elided");
+  });
+
+  it("scrubs no stored original that already holds the text around each placeholder as scrubbed today", () => {
+    const scrubbed: string[] = [];
+    const scrub = (text: string) => { scrubbed.push(text); return scrubKeys(text); };
+    const original = `key [REDACTED]\n${output(400)}\ndone`;
+    expect(compare(original, `key sk-abc\n${fold(400)}\ndone`, scrub)).toBe("elided");
+    expect(scrubbed).not.toContain(original);
+  });
+
+  it("still matches a stored original that was captured before today's rules redacted it", () => {
+    expect(compare(`key sk-abc\n${output(400)}\ndone`, `key sk-abc\n${fold(400)}\ndone`, scrubKeys)).toBe("elided");
   });
 
   it("tries no placeholder in a row the parser did not find folded", () => {
