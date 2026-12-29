@@ -1,11 +1,12 @@
 # kp.8 release scope
 
-Planned contents of the next fork release after `v0.16.0-kp.7`. Nothing here is
-implemented yet. Line numbers refer to `v0.16.0-kp.7` (`16d0205`).
+Planned contents of the next fork release after `v0.16.0-kp.7`. Items not marked
+done are not implemented yet. Line numbers refer to `v0.16.0-kp.7` (`16d0205`).
 
 ## Prerequisite
 
-Merge the open fork PRs kingpeti/lcm#1 to kingpeti/lcm#13 (#5 is still a draft).
+Done: the fork PRs kingpeti/lcm#1 to kingpeti/lcm#13 are merged, except
+kingpeti/lcm#10, which was closed because item 10 replaces it.
 
 ## Carried over from kp.7
 
@@ -58,7 +59,7 @@ still listed.
    change the same `session_id` is stored in two project databases. Compaction
    follows one of them, and the other copy stays uncompacted forever. Capture
    should key the session to one project.
-10. Exclude subagent conversations from compaction (approved).
+10. Exclude subagent conversations from compaction (done).
     - Filter in `findUncompacted`, which the SessionStart sweep and the CLI both
       use: `is_timeline = 0 AND (session_id GLOB 'agent-*' OR parent_session_id IS
       NOT NULL)`. Both conditions are needed because some `agent-*` conversations
@@ -66,12 +67,14 @@ still listed.
     - Why: subagent conversations are reachable only through the sweep, which
       compacts at most `autoCompactSessionStartMax` (default 2) per session start.
       Subagent inflow is far higher, so the queue never drains. Subagents account
-      for about 65% of summarizer calls, and no restore path reads their summaries.
+      for about 65% of summarizer calls, and Claude Code's restore never reads their
+      summaries.
     - Cost: `/promote` stops creating memories from subagent summaries (under 0.2%
       of active promoted memories today). `lcm_expand` has no summary to expand for
       new subagent work. `lcm_grep` loses paraphrase hits on those summaries, while
-      raw subagent messages stay searchable in `messages_fts`. Existing subagent
-      summaries are kept.
+      raw subagent messages stay searchable in `messages_fts`. A new Codex or OMP
+      session that falls back to a subagent's conversation as the project's latest
+      restores raw messages only. Existing subagent summaries are kept.
 11. Thread `previous_summary` only in `--replay`. A plain `lcm compact` keeps
     `previousSummaryByCwd` (`src/batch-compact.ts:268`) and passes the latest
     summary of one conversation to the next conversation in the same cwd

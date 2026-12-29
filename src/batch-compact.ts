@@ -1,4 +1,5 @@
 import { replayParallelism, runReplayProjects } from "./replay-projects.js";
+import { subagentConversationSql } from "./search/native-history.js";
 import { readdirSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { readProjectMetaIn } from "./daemon/project-meta.js";
@@ -168,6 +169,9 @@ export function findUncompacted(
         ${rawContextJoin}
         ${summaryCountJoin}
         WHERE c.session_id <> 'lcm:project-timeline' AND COALESCE(${metricsAlias}.msg_count, 0) > 0
+          -- Claude Code's restore never reads a subagent's summary, and subagents outnumber sessions
+          -- so far that they would hold the sweep's few slots for good. Their raw messages stay.
+          AND NOT ${subagentConversationSql(db)}
           -- /compact reaches a session through its newest conversation, so an older one
           -- (closed by an OMP /clear) would be listed on every run and never compacted.
           AND NOT EXISTS (

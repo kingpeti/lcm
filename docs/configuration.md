@@ -1214,6 +1214,16 @@ conversations already compacting, and considers only a session's newest
 conversation: an OMP `/clear` closes the one before it, which `/compact` cannot
 reach by session id.
 
+Neither the sweep nor `lcm compact` selects a subagent's conversation (a session id
+starting with `agent-`, or one attributed to a parent session). Claude Code's restore
+never reads those summaries, and subagents would take the sweep's slots from the sessions
+themselves. A new Codex or OMP session restores the project's latest conversation, and when
+that is a subagent's, it gets the last raw messages only. Raw subagent messages stay stored
+and `lcm grep` finds them. Summaries written before this rule are kept, except by
+`lcm import --rebuild` and `lcm import --replay --restart`, which discard a session's
+summaries whether or not it is a subagent's. `lcm import --replay` still summarizes the
+subagent transcripts it finds.
+
 `compaction.autoCompactSessionStartMax` (default `2`) caps how many conversations
 one session start requests compaction for, oldest-first; a larger backlog drains
 across successive starts instead of bursting the summarizer. Set `hooks.disableAutoCompact`

@@ -21,6 +21,7 @@ import { projectId } from "./daemon/project.js";
 import { closeLcmConnection, getLcmConnection, openStandaloneLcmConnection } from "./db/connection.js";
 import { runLcmMigrations } from "./db/migration.js";
 import { SummaryStore } from "./store/summary-store.js";
+import { subagentConversationSql } from "./search/native-history.js";
 import type { DaemonClient } from "./daemon/client.js";
 import { createLcmPaths, type LcmPaths } from "./lcm-paths.js";
 
@@ -796,14 +797,17 @@ export async function clearReplayState(opts: {
   }
 }
 
-/** Conversations touched by any run of this command, via its frozen manifest. */
+/**
+ * Conversations touched by any run of this command, via its frozen manifest. A `compact` manifest
+ * from before subagents were left out can name them: their summaries stay, as no run rewrites them.
+ */
 function loadReplayConversationIds(db: DatabaseSync, command: ReplayCommand): number[] {
   const rows = db
     .prepare(
       `SELECT DISTINCT c.conversation_id
        FROM replay_manifest m
        JOIN conversations c ON c.session_id = m.session_id
-       WHERE m.command = ?`,
+       WHERE m.command = ?${command === "compact" ? ` AND NOT ${subagentConversationSql(db)}` : ""}`,
     )
     .all(command) as unknown as { conversation_id: number }[];
   return rows.map((row) => row.conversation_id);

@@ -224,6 +224,34 @@ describe("findUncompacted", () => {
     expect(noProtectedTail.map((candidate) => candidate.sessionId)).toEqual(["eligible", "tail-only"]);
   });
 
+  it("leaves subagent conversations out of every scan, named as one or attributed to a parent", () => {
+    const { paths, cwd, db } = makeProject();
+    for (const [sessionId, parent] of [["main", null], ["agent-with-parent", "main"], ["agent-without-parent", null], ["renamed-child", "main"]] as const) {
+      const conversation = createConversation(db, sessionId, "2026-01-01");
+      db.prepare("UPDATE conversations SET parent_session_id = ? WHERE conversation_id = ?").run(parent, conversation);
+      insertContextItem(db, conversation, 0, "message", insertMessage(db, conversation, 0, 50));
+    }
+
+    for (const candidates of [
+      findUncompacted(paths, 10, false, cwd),
+      findUncompacted(paths, 10, false, cwd, false, { freshTailCount: 0 }),
+      findUncompacted(paths, 10, true, cwd, true),
+    ]) {
+      expect(candidates.map((candidate) => candidate.sessionId)).toEqual(["main"]);
+    }
+  });
+
+  it("still lists a project whose store no migration gave the parent column, on a read-only scan", () => {
+    const { paths, cwd, db } = makeProject();
+    for (const sessionId of ["main", "agent-child"]) {
+      const conversation = createConversation(db, sessionId, "2026-01-01");
+      insertContextItem(db, conversation, 0, "message", insertMessage(db, conversation, 0, 50));
+    }
+    db.exec("ALTER TABLE conversations DROP COLUMN parent_session_id");
+
+    expect(findUncompacted(paths, 10, true, cwd).map((candidate) => candidate.sessionId)).toEqual(["main"]);
+  });
+
   it("lists only a session's newest conversation: /compact reaches a session through it", () => {
     const { paths, cwd, db } = makeProject();
 

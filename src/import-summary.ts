@@ -113,7 +113,7 @@ export function printRebuildSummary(run: RebuildRunResult, opts: { apply: boolea
       console.log("  Nothing to rebuild. No changes written.");
     }
   } else if (run.sessions.some((s) => s.rebuilt)) {
-    console.log("  Regenerate the rebuilt sessions' summaries with `lcm compact`, or threaded with `lcm import --provider claude --replay`.");
+    console.log("  Regenerate the rebuilt sessions' summaries with `lcm compact`, which skips subagent sessions, or for all of them, threaded, with `lcm import --provider claude --replay`.");
   }
 }
 
