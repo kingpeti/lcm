@@ -1,0 +1,50 @@
+test/claude-transcript-damage.test.ts
+  s_72059bc161fb1f::t_db7cfe8c0bc053 1-201
+  s_72059bc161fb1f::t_824a204bf3a9c7 202-309
+.changeset/recover-nul-damaged-transcript.md
+  s_72059bc161fb1f::t_40c961a8fb3360 1-7
+docs/architecture.md
+  s_72059bc161fb1f::t_5e20ba66b1256e 287,877-878
+docs/import.md
+  s_72059bc161fb1f::t_3442a140ca7fd1 169-170,185
+docs/kp8-scope.md
+  s_72059bc161fb1f::t_1a3567e1c5ec2b 85-96
+src/capture.ts
+  s_72059bc161fb1f::t_15e45b87fd3e67 87-88,119-120,256,270-271,336,423-427
+src/claude-rebuild.ts
+  s_72059bc161fb1f::t_60c8adc2595650 1,8,114-115,159-163,167-181
+src/claude-transcript-reader.ts
+  s_72059bc161fb1f::t_5f2278e012554c 16-17
+src/daemon/routes/compact.ts
+  s_72059bc161fb1f::t_2b58d70f3d373c 313
+src/daemon/routes/ingest.ts
+  s_72059bc161fb1f::t_26d655eebd6c1f 106-107,140,166-167,177,190,499,552-554
+src/db/transcript-cursor.ts
+  s_72059bc161fb1f::t_f8c0dde7a39eac 107
+src/jsonl-transcript-reader.ts
+  s_72059bc161fb1f::t_3cf30db4e87690 89-93,164-176,185,333,353,374-376,408,418,512-514,538,566
+src/store/conversation-store.ts
+  s_72059bc161fb1f::t_87b522d5a6d5a5 241-249,430,436,442,449,466,478-494,602
+src/transcript-source.ts
+  s_72059bc161fb1f::t_b7f24925260712 69-70,120-121,270-271,288-296,303-307,320-326,337,348-349,353-356
+test/daemon/routes/compact.test.ts
+  s_72059bc161fb1f::t_c203bad9603c95 170-194
+test/daemon/routes/ingest-subagent-skip.test.ts
+  s_72059bc161fb1f::t_925d7212d4be89 146-168
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b895bac9555328cb48e6ad82c92014578f4653f2",
+  "prompts": {},
+  "sessions": {
+    "s_72059bc161fb1f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6b54b919-56ad-48f7-842f-892d7cf764f5",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Peter Szabó <peti@msoft.hu>"
+    }
+  }
+}
