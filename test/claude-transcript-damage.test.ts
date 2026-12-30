@@ -131,7 +131,28 @@ describe("a transcript blanked where capture had read it", () => {
     blankFrom(offsetOf("one") + line("one").length);
     appendFileSync(path, `\n${call("new-call")}`);
     expect(await captured()).toHaveLength(1);
-    expect(db.prepare("SELECT tool_use_id AS id FROM claude_tool_use_models ORDER BY id").all()).toEqual([{ id: "lost-call" }, { id: "new-call" }]);
+    const indexed = () => db.prepare("SELECT tool_use_id AS id FROM claude_tool_use_models ORDER BY id").all();
+    expect(indexed()).toEqual([{ id: "lost-call" }, { id: "new-call" }]);
+
+    // A later full read finds the call no more than the recovery did.
+    db.exec("UPDATE codex_ingest_cursors SET prefix_fingerprint = NULL");
+    appendFileSync(path, call("next-call"));
+    expect(await captured()).toHaveLength(1);
+    expect(indexed()).toEqual([{ id: "lost-call" }, { id: "new-call" }, { id: "next-call" }]);
+  });
+
+  it("recovers when the line after the damage is complete but has no newline yet", async () => {
+    const { captured } = await storedSession();
+    blankFrom(offsetOf("five"));
+    const last = line("seven").trimEnd();
+    appendFileSync(path, `\n${last.slice(0, -5)}`);
+    await expect(captured()).rejects.toThrow("NUL bytes where lcm had already read messages");
+    expect(marks()).toBe(0);
+    appendFileSync(path, last.slice(-5));
+    expect(await captured()).toEqual(["seven"]);
+    appendFileSync(path, `\n${line("eight")}`);
+    expect(await captured()).toEqual(["eight"]);
+    expect(storedContents()).toEqual(["one", "two", "three", "four", "five", "six", "seven", "eight"]);
   });
 
   it("needs no recovery when the damage hides nothing stored", async () => {
@@ -185,7 +206,7 @@ describe("a transcript blanked where capture had read it", () => {
   it("still fills the times of the messages after the damage", async () => {
     const { input, captured } = await storedSession();
     blankFrom(offsetOf("five"));
-    appendFileSync(path, "\n" + JSON.stringify({ timestamp: "2026-12-29T19:40:39.280Z", message: { role: "user", content: "seven" } }) + "\n");
+    appendFileSync(path, "\n" + JSON.stringify({ timestamp: "2026-01-01T00:00:00.000Z", message: { role: "user", content: "seven" } }) + "\n");
     await captured();
     db.exec("UPDATE messages SET event_at = NULL, event_time_source = NULL");
     expect((await backfillSessionEventTimes(db, input, new ScrubEngine([], []))).updated).toBe(1);
@@ -222,7 +243,7 @@ describe("a transcript that is still refused", () => {
 
   it("still holds stored messages after the damage, because its bytes moved", async () => {
     const { capture, input, captured } = fixture();
-    const minute = (value: number) => `2026-12-29T18:0${value}:00.000Z`;
+    const minute = (value: number) => `2026-01-01T00:0${value}:00.000Z`;
     const stored = ["one", "two", "three", "four", "five"].map((content, index) => line(content, minute(index)));
     writeFileSync(path, stored.join(""));
     await capture.captureTranscript(input);
@@ -268,6 +289,25 @@ it("a rebuild leaves a damaged session alone before capture has recovered it", a
   const { plan } = await capture.rebuildTranscript({ ...input, client: "claude" });
   expect(plan).toMatchObject({ kind: "ambiguous", reason: expect.stringContaining("blanked") });
   expect(storedContents()).toHaveLength(6);
+});
+
+it.each([
+  // The last byte capture read survives in both: a hole ends before it, or the record's newline was not written yet.
+  ["a hole before the last record", lines("one", "same", "same", "four"), (bytes: Buffer) => {
+    const second = bytes.lastIndexOf(line("same"));
+    return bytes.fill(0, second, second + line("same").length - 1);
+  }],
+  ["NULs straight after the last record", lines("one", "same", "same").trimEnd(), (bytes: Buffer) => Buffer.concat([bytes, Buffer.alloc(40), Buffer.from("\n")])],
+])("a rebuild leaves alone a session that lost a message to %s", async (_label, original, damage) => {
+  const { input, capture } = fixture();
+  writeFileSync(path, original);
+  await capture.captureTranscript({ ...input, source: "import" });
+  const before = storedContents();
+  writeFileSync(path, damage(readFileSync(path)));
+  appendFileSync(path, line("later"));
+  const { plan } = await capture.rebuildTranscript({ ...input, client: "claude" });
+  expect(plan).toMatchObject({ kind: "ambiguous", reason: expect.stringContaining("blanked") });
+  expect(storedContents()).toEqual(before);
 });
 
 it("a rebuild still repairs a session when the crash blanked only a record without a message", async () => {

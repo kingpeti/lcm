@@ -77,6 +77,8 @@ export interface StoredTranscript {
    * the stored history is verified against the current transcript parse.
    */
   verifyAfterCompaction?(): Promise<boolean>;
+  /** Whether an earlier capture kept messages of the session that a crash had blanked in the transcript. */
+  holdsLostMessages?(): boolean;
 }
 
 export interface ReadContext extends TranscriptLocator {
@@ -352,7 +354,7 @@ const claudeSource: TranscriptSource = {
       checkpoint: validated && ctx.redactionKey !== undefined && (stored || messages.length > 0)
         ? { ...delta.cursor, redactionKey: ctx.redactionKey, toolUseModels: delta.toolUseModels,
             // The index is the only place left that names the model of a lost call.
-            replaceToolUseModels: !delta.resumed && !recovers,
+            replaceToolUseModels: !delta.resumed && !recovers && !stored?.holdsLostMessages?.(),
             validatedCount: !delta.resumed && stored ? prefixCount : delta.cursor.messageCount,
             pendingFingerprint: !delta.resumed && stored ? capturedFingerprint(fresh, ctx.scrub) : undefined,
             chunks: delta.chunks }

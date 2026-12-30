@@ -173,10 +173,12 @@ function lostMessagesUnderCursor(db: DatabaseSync, conversationId: number): bool
   const cursor = db.prepare("SELECT transcript_path AS path, byte_offset AS offset, message_count AS messageCount FROM codex_ingest_cursors WHERE conversation_id = ?")
     .get(conversationId) as { path: string; offset: number; messageCount: number } | undefined;
   if (!cursor || !existsSync(cursor.path)) return false;
-  const consumed = readFileSync(cursor.path).subarray(0, cursor.offset);
-  if (consumed.length < cursor.offset || consumed.at(-1) !== 0) return false;
-  const intact = consumed.subarray(0, consumed.lastIndexOf("\n") + 1).toString("utf8").split("\n");
-  return intact.filter((record) => parseClaudeTranscriptRecord(record).message).length < cursor.messageCount;
+  const bytes = readFileSync(cursor.path);
+  // Through the end of the last line read from: NULs after a record that had no newline yet spoil it too.
+  const lineEnd = bytes.indexOf("\n", Math.max(0, cursor.offset - 1));
+  const read = lineEnd === -1 ? bytes : bytes.subarray(0, lineEnd);
+  return read.includes(0) &&
+    read.toString("utf8").split("\n").filter((record) => parseClaudeTranscriptRecord(record).message).length < cursor.messageCount;
 }
 
 /**

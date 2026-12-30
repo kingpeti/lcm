@@ -9,7 +9,7 @@ export interface ClaudeTranscriptCursor extends JsonlTranscriptCursor {
   redactionKey: string;
   /** Only this read's pairs, persisted with the cursor; never transcript content. */
   toolUseModels?: ReadonlyMap<string, string>;
-  /** A recovery read replaces the index; an append only adds its new pairs. */
+  /** A full read replaces the index, unless the session holds messages its transcript lost; an append only adds its new pairs. */
   replaceToolUseModels?: boolean;
   /** An existing session's enrollment compared only its previously stored prefix. */
   validatedCount?: number;

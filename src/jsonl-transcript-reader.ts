@@ -412,6 +412,8 @@ async function scanRecords<M, R extends JsonlTranscriptRecord<M>>(
       take(parseCompleteRecord(format, record, pendingOffset));
       committedOffset = position;
       recordBoundary = false;
+      // A complete record holds no NUL, so it is not on the damaged line.
+      if (damaged) damaged.followed = true;
     }
   }
 

@@ -315,6 +315,7 @@ export class SessionCapture {
       checkpoint: source.loadCheckpoint?.(this.db, stored.conversationId, transcriptPath),
       parserShapeMatches: () => this.conversationStore.sessionHasParserShape(sessionId, CLAUDE_PARSER_SHAPE),
       verifyAfterCompaction: () => this.conversationStore.sessionComparableAfterCompaction(sessionId),
+      holdsLostMessages: () => this.conversationStore.lostFromTranscriptCount(sessionId) > 0,
     };
   }
 
