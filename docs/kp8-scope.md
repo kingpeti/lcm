@@ -82,6 +82,18 @@ still listed.
     conversation's own prior summary, so unrelated conversations seed each other's
     summaries.
 
+## From the crash of 2026-12-29
+
+12. Resume capture after a crash blanked part of a transcript (done).
+    - A Windows crash left NUL bytes where capture had already read 22 messages.
+      Stored history was no longer the transcript's prefix, so every `/ingest` of
+      that session, and every `/compact` that reads its transcript, answered 400.
+      Its subagents were not captured either, and the error recommended a rebuild
+      that cannot help.
+    - Capture now keeps such rows, marks them as no longer in the transcript, and
+      appends what follows the damage. A Codex or OMP transcript damaged the same
+      way is still refused.
+
 ## Release housekeeping
 
 - Delete the inherited upstream tag `v0.16.0` (`0c17dbf`) from the fork.

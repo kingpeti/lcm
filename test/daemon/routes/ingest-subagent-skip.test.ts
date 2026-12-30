@@ -143,6 +143,29 @@ describe("POST /ingest skips a subagent transcript whose capture would be a no-o
     expect(subagentContents()).toEqual(["do the task", "done"]);
   });
 
+  it("captures on after a crash blanked stored messages of the parent and the subagent, and logs how many it kept", async () => {
+    const { sessionId, parentTranscriptPath, subagentPath } = setUp();
+    await start();
+    await ingest(sessionId);
+    for (const path of [parentTranscriptPath, subagentPath]) {
+      const bytes = readFileSync(path);
+      bytes.fill(0, bytes.indexOf("\n") + 1);
+      writeFileSync(path, bytes);
+      appendFileSync(path, "\n" + JSON.stringify(message("user", "after the crash")) + "\n");
+    }
+
+    expect(await ingest(sessionId)).toMatchObject({ ingested: 1 });
+    expect(log.write.mock.calls.filter(([, event]) => event === "ingest.transcript_damaged")).toEqual([
+      ["warn", "ingest.transcript_damaged", { cwd, session_id: sessionId, kept: 1 }],
+      ["warn", "ingest.transcript_damaged", { cwd, session_id: SUBAGENT, parent_session_id: sessionId, kept: 1 }],
+    ]);
+    expect(subagentContents()).toEqual(["do the task", "done", "after the crash"]);
+    // As after any full read, one more capture compares the appended rows; then the subagent is skipped again.
+    await ingest(sessionId);
+    await ingest(sessionId);
+    expect(timing()).toMatchObject(counts({ subagents_skipped: 1 }));
+  });
+
   it("captures a subagent transcript that grew since its cursor", async () => {
     const { sessionId, subagentPath } = setUp();
     await start();

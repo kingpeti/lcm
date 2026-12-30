@@ -13,6 +13,8 @@ export interface ClaudeTranscriptCursor extends JsonlTranscriptCursor {
   replaceToolUseModels?: boolean;
   /** An existing session's enrollment compared only its previously stored prefix. */
   validatedCount?: number;
+  /** Loaded: the path the cursor was saved under. Its offset means nothing in another copy of the transcript. */
+  transcriptPath?: string;
   /** Scrubbed, normalized digest of the tail written during that enrollment. */
   pendingFingerprint?: string;
   /** Saved with the cursor: the chunks this read hashed, over messages it accepted or stored. */

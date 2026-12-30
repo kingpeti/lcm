@@ -167,6 +167,31 @@ describe("required pre-compaction capture", () => {
     }
   });
 
+  it("captures on after a crash blanked stored messages, and logs how many it kept", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "lcm-precompact-damaged-"));
+    dirs.push(cwd);
+    const transcriptPath = join(cwd, "precompact-damaged.jsonl");
+    const line = (content: string) => JSON.stringify({ message: { role: "user", content } }) + "\n";
+    const events: unknown[][] = [];
+    const log = { ...noopDaemonLog, write: (...record: unknown[]) => { events.push(record); } };
+    const capture = async () => {
+      const { res, getBody } = mockRes();
+      await createCompactHandler(makeConfig("disabled"), paths, undefined, log)({} as any, res, JSON.stringify({
+        session_id: "precompact-damaged", cwd, transcript_path: transcriptPath, capture_required: true,
+      }));
+      return getBody().captureOutcome;
+    };
+    writeFileSync(transcriptPath, line("kept") + line("blanked"));
+    expect(await capture()).toMatchObject({ status: "completed", messages: 2 });
+    writeFileSync(transcriptPath, line("kept") + "\0".repeat(line("blanked").length) + "\n" + line("after the crash"));
+
+    expect(await capture()).toMatchObject({ status: "completed", messages: 1 });
+    expect(events.filter(([, event]) => event === "compact.transcript_damaged")).toEqual([
+      ["warn", "compact.transcript_damaged", { cwd, session_id: "precompact-damaged", kept: 1 }],
+    ]);
+    expect(await readMessageCount(cwd, "precompact-damaged")).toBe(3);
+  });
+
   it("retains both Sessions when callers reuse a pre-compaction operation id", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "lcm-precompact-shared-id-"));
     dirs.push(cwd);

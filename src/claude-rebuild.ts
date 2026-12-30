@@ -1,11 +1,11 @@
-import { existsSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import * as sqlite from "node:sqlite";
 import type { DatabaseSync } from "node:sqlite";
 import { compareStoredMessageContent, normalizeMessageContent } from "./message-content.js";
 import { REDACTION_MARKER } from "./scrub.js";
 import { ConversationStore } from "./store/conversation-store.js";
-import { CLAUDE_PARSER_SHAPE, TOOL_ERROR_MARKER, type ParsedMessage } from "./transcript.js";
+import { CLAUDE_PARSER_SHAPE, parseClaudeTranscriptRecord, TOOL_ERROR_MARKER, type ParsedMessage } from "./transcript.js";
 
 /**
  * Rebuilding a Claude Code session from its transcript. Before compaction stopped counting
@@ -111,7 +111,8 @@ export async function planSessionRebuild(
   if (!transcript) return { ...base, kind: "unavailable", reason: "no transcript file" };
   if (conversationId === undefined) return { ...base, kind: "ambiguous", reason: `${conversations.length} conversations` };
   const untagged = conversations[0].role_tagging === null;
-  const stored = await new ConversationStore(db).getSessionMessages(sessionId);
+  const store = new ConversationStore(db);
+  const stored = await store.getSessionMessages(sessionId);
   // A folded transcript is never rebuilt from (below), so a stored history that is its prefix
   // under the capture guard's compare is aligned; `align` would scrub every row on both sides
   // to say so, and rescan every position for each redacted stored row.
@@ -155,7 +156,27 @@ export async function planSessionRebuild(
     approximateMatch(stored, current, 0, transcript.length, scrub, untagged) === undefined &&
     approximateMatch(stored, legacy, 0, legacy.messages.length, scrub, untagged) === undefined).length;
   if (lost > 0) return { ...base, gaps, extras, kind: "ambiguous", reason: `${lost} stored messages are not in the transcript` };
+  const blanked = store.lostFromTranscriptCount(sessionId);
+  if (blanked > 0) return { ...base, gaps, extras, kind: "ambiguous", reason: `${blanked} stored messages were lost from the transcript in a crash; a rebuild would delete them` };
+  if (lostMessagesUnderCursor(db, conversationId)) {
+    return { ...base, gaps, extras, kind: "ambiguous", reason: "a crash blanked transcript records already captured; a rebuild would delete their stored messages" };
+  }
   return { ...base, gaps, extras, kind: "repairable" };
+}
+
+/**
+ * Whether NUL bytes stand where capture had read messages (see `TranscriptDamage`): the stored rows
+ * are then the only copy, even when equal ones, such as bare tool names, occur elsewhere in the file.
+ */
+function lostMessagesUnderCursor(db: DatabaseSync, conversationId: number): boolean {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'codex_ingest_cursors'").get()) return false;
+  const cursor = db.prepare("SELECT transcript_path AS path, byte_offset AS offset, message_count AS messageCount FROM codex_ingest_cursors WHERE conversation_id = ?")
+    .get(conversationId) as { path: string; offset: number; messageCount: number } | undefined;
+  if (!cursor || !existsSync(cursor.path)) return false;
+  const consumed = readFileSync(cursor.path).subarray(0, cursor.offset);
+  if (consumed.length < cursor.offset || consumed.at(-1) !== 0) return false;
+  const intact = consumed.subarray(0, consumed.lastIndexOf("\n") + 1).toString("utf8").split("\n");
+  return intact.filter((record) => parseClaudeTranscriptRecord(record).message).length < cursor.messageCount;
 }
 
 /**

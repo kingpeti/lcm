@@ -238,6 +238,15 @@ const NOT_COMPACTION_EVENT = `NOT EXISTS (
   SELECT 1 FROM message_parts p WHERE p.message_id = m.message_id AND p.part_type = 'compaction'
 )`;
 
+/** The metadata of the message part that marks a row {@link ConversationStore.markLostFromTranscript} set apart. */
+const LOST_FROM_TRANSCRIPT = "lost-from-transcript";
+
+/** Also excludes the rows a crash blanked in the transcript after they were stored: what is left is the transcript's prefix. */
+const IN_TRANSCRIPT = `NOT EXISTS (
+  SELECT 1 FROM message_parts p WHERE p.message_id = m.message_id
+    AND (p.part_type = 'compaction' OR (p.part_type = 'snapshot' AND p.metadata = '${LOST_FROM_TRANSCRIPT}'))
+)`;
+
 // ── ConversationStore ─────────────────────────────────────────────────────────
 
 export class ConversationStore {
@@ -418,26 +427,26 @@ export class ConversationStore {
       .run(parserShape, sessionId, parserShape);
   }
 
-  /** Transcript messages stored across every conversation of the session; compaction's own event rows are not counted. */
+  /** Messages of the session the transcript holds, across every conversation; compaction's own event rows and rows the transcript lost are not counted. */
   async getSessionMessageCount(sessionId: string): Promise<number> {
     const row = this.db
       .prepare(
         `SELECT COUNT(*) AS count FROM messages m
          JOIN conversations c ON c.conversation_id = m.conversation_id
-         WHERE c.session_id = ? AND ${NOT_COMPACTION_EVENT}`,
+         WHERE c.session_id = ? AND ${IN_TRANSCRIPT}`,
       )
       .get(sessionId) as unknown as CountRow | undefined;
     return row?.count ?? 0;
   }
 
-  /** Every conversation's transcript messages of the session, oldest conversation first, each in `seq` order; compaction's own event rows are left out. */
+  /** Every conversation's transcript messages of the session, oldest conversation first, each in `seq` order; compaction's own event rows and rows the transcript lost are left out. */
   async getSessionMessages(sessionId: string, offset = 0, limit = -1): Promise<MessageRecord[]> {
     const rows = this.db
       .prepare(
         `SELECT m.message_id, m.conversation_id, m.seq, m.role, m.content, m.token_count, m.created_at, ${this.eventTimeColumn("m.")} AS event_at, ${this.eventSourceColumn("m.")} AS event_time_source
          FROM messages m
          JOIN conversations c ON c.conversation_id = m.conversation_id
-         WHERE c.session_id = ? AND ${NOT_COMPACTION_EVENT}
+         WHERE c.session_id = ? AND ${IN_TRANSCRIPT}
          ORDER BY c.created_at, c.conversation_id, m.seq LIMIT ? OFFSET ?`,
       )
       .all(sessionId, limit, offset) as unknown as MessageRow[];
@@ -454,7 +463,7 @@ export class ConversationStore {
       ORDER BY created_at, conversation_id`).all(sessionId) as Array<{ conversation_id: number }>;
     const page = this.db.prepare(`SELECT m.message_id, m.conversation_id, m.seq, m.role, m.content, m.token_count,
       m.created_at, ${this.eventTimeColumn("m.")} AS event_at, ${this.eventSourceColumn("m.")} AS event_time_source FROM messages m
-      WHERE m.conversation_id = ? AND m.seq > ? AND ${NOT_COMPACTION_EVENT} ORDER BY m.seq LIMIT ?`);
+      WHERE m.conversation_id = ? AND m.seq > ? AND ${IN_TRANSCRIPT} ORDER BY m.seq LIMIT ?`);
     for (const conversation of conversations) {
       let seq = -1;
       for (;;) {
@@ -464,6 +473,23 @@ export class ConversationStore {
         seq = rows.at(-1)!.seq;
       }
     }
+  }
+
+  /**
+   * Sets stored messages apart as no longer in the session's transcript. They stay in context,
+   * summaries and search; only what is compared with the transcript leaves them out.
+   */
+  markLostFromTranscript(sessionId: string, messageIds: readonly number[]): void {
+    const mark = this.db.prepare(`INSERT INTO message_parts (part_id, message_id, session_id, part_type, ordinal, metadata)
+      VALUES (?, ?, ?, 'snapshot', (SELECT COALESCE(MAX(ordinal) + 1, 0) FROM message_parts WHERE message_id = ?), ?)`);
+    for (const messageId of messageIds) mark.run(randomUUID(), messageId, sessionId, messageId, LOST_FROM_TRANSCRIPT);
+  }
+
+  /** How many of the session's messages {@link markLostFromTranscript} set apart. */
+  lostFromTranscriptCount(sessionId: string): number {
+    return (this.db.prepare(`SELECT COUNT(*) AS count FROM message_parts p
+      JOIN messages m ON m.message_id = p.message_id JOIN conversations c ON c.conversation_id = m.conversation_id
+      WHERE c.session_id = ? AND p.part_type = 'snapshot' AND p.metadata = ?`).get(sessionId, LOST_FROM_TRANSCRIPT) as unknown as CountRow).count;
   }
 
   /** Fill unknown event times without changing capture timestamps or an earlier repair. */
@@ -573,7 +599,7 @@ export class ConversationStore {
     for (const row of this.db.prepare(
       `SELECT m.message_id, m.conversation_id, m.seq, m.role, m.content
        FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id
-       WHERE c.session_id = ? AND ${NOT_COMPACTION_EVENT}
+       WHERE c.session_id = ? AND ${IN_TRANSCRIPT}
        ORDER BY c.created_at, c.conversation_id, m.seq LIMIT ?`,
     ).iterate(sessionId, count)) hash.update(JSON.stringify(row));
     return hash.digest("hex");
