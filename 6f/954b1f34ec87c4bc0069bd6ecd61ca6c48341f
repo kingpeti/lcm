@@ -1,0 +1,23 @@
+.claude-plugin/marketplace.json
+  s_72059bc161fb1f::t_cf00659635d2cc 14,17
+.claude-plugin/plugin.json
+  s_72059bc161fb1f::t_c5fc2b11456b94 3
+docs/kp8-scope.md
+  s_72059bc161fb1f::t_6c66881aac727f 3-5
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6f954b1f34ec87c4bc0069bd6ecd61ca6c48341f",
+  "prompts": {},
+  "sessions": {
+    "s_72059bc161fb1f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6b54b919-56ad-48f7-842f-892d7cf764f5",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Peter Szabó <peti@msoft.hu>"
+    }
+  }
+}
