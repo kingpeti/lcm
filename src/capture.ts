@@ -84,6 +84,8 @@ export interface CaptureInput {
   restampParserShape?: boolean;
   /** How many leading messages `messages` already omits (an adapter checkpoint resume). */
   sourceOffset?: number;
+  /** The stored messages after the first `sourceOffset` the transcript lost; they are marked so in the same transaction. */
+  lostMessageIds?: number[];
   /** Clears among `messages`: each opens a new conversation for the messages from its position on. */
   boundaries?: ConversationBoundary[];
   /** Transcript path; when `attribution` is absent and this is a subagent transcript, its sidecar supplies it. */
@@ -114,6 +116,8 @@ export interface TranscriptCaptureResult extends CaptureResult {
   transcriptPath: string;
   /** Tokenade-folded transcript rows this read held past the stored history, restored from tokenade's stash or kept folded. */
   folds?: FoldedRows;
+  /** How many stored messages this read found blanked in the transcript by a crash; the rows are kept. */
+  lostMessages?: number;
   /** Fills the model on the session's events whose hook payload could not carry one. */
   backfillModels(events: EventsDb): void;
 }
@@ -249,6 +253,7 @@ export class SessionCapture {
       parserShape: source.client === "claude" ? CLAUDE_PARSER_SHAPE : null,
       restampParserShape: delta.restampParserShape,
       sourceOffset: delta.sourceOffset,
+      lostMessageIds: delta.lostMessageIds,
       boundaries: delta.boundaries,
       transcriptPath,
       attribution: input.attribution,
@@ -262,7 +267,8 @@ export class SessionCapture {
     });
     const databases = this.db.prepare("PRAGMA database_list").all() as Array<{ name: string; file: string }>;
     const dbPath = databases.find(row => row.name === "main")!.file;
-    return { ...written, transcriptPath, ...(delta.folds ? { folds: delta.folds } : {}), ...(delta.verification ? { verification: {
+    return { ...written, transcriptPath, ...(delta.folds ? { folds: delta.folds } : {}),
+      ...(delta.lostMessageIds && written.conversationId > 0 ? { lostMessages: delta.lostMessageIds.length } : {}), ...(delta.verification ? { verification: {
       ...delta.verification, verified: delta.verification.verified && written.conversationId > 0,
     } } : {}), backfillModels: (events) => {
       if (!source.backfillModels || delta.checkpoint === undefined) return delta.backfillModels(events, input.sessionId);
@@ -309,6 +315,7 @@ export class SessionCapture {
       checkpoint: source.loadCheckpoint?.(this.db, stored.conversationId, transcriptPath),
       parserShapeMatches: () => this.conversationStore.sessionHasParserShape(sessionId, CLAUDE_PARSER_SHAPE),
       verifyAfterCompaction: () => this.conversationStore.sessionComparableAfterCompaction(sessionId),
+      holdsLostMessages: () => this.conversationStore.lostFromTranscriptCount(sessionId) > 0,
     };
   }
 
@@ -327,7 +334,7 @@ export class SessionCapture {
   async write(input: CaptureInput): Promise<CaptureResult> {
     if (input.sessionId === TIMELINE_SESSION_ID) return { conversationId: 0, records: [], totalCounts: { gitleaks: 0, builtIn: 0, global: 0, project: 0 } };
     const discoveredCwd = discoverWorkerDescendant(new WorkerStore(this.db), input.sessionId, input.transcriptPath);
-    const storedCount = await this.conversationStore.getSessionMessageCount(input.sessionId);
+    const storedCount = await this.conversationStore.getSessionMessageCount(input.sessionId) - (input.lostMessageIds?.length ?? 0);
     const start = Math.max(0, storedCount - (input.sourceOffset ?? 0));
     const scrubbed = await this.scrub(input.messages.slice(start));
     return this.conversationStore.withTransaction(() => this.writeInTransaction(input, scrubbed, discoveredCwd));
@@ -414,6 +421,11 @@ export class SessionCapture {
     // Only a caller that knows the provenance stamps it; an unknown one is verified on its next Claude capture.
     const parserShape = input.parserShape ?? null;
     const conversation = await this.conversationStore.getOrCreateConversation(input.sessionId, undefined, attribution, parserShape);
+    if (input.lostMessageIds) {
+      const lostIds = (await this.conversationStore.getSessionMessages(input.sessionId, input.sourceOffset)).map((message) => message.messageId);
+      if (lostIds.join() !== input.lostMessageIds.join()) throw new TranscriptSourceError("Stored Claude history changed during recovery");
+      this.conversationStore.markLostFromTranscript(input.sessionId, lostIds);
+    }
     const storedCount = await this.conversationStore.getSessionMessageCount(input.sessionId);
     // A resumed read may skip only an already-stored prefix; new content begins at the stored count.
     let start = Math.max(0, storedCount - (input.sourceOffset ?? 0));

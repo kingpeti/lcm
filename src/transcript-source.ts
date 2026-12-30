@@ -66,8 +66,8 @@ export interface StoredTranscript {
   /** Whether every Claude conversation uses the current parser output shape. */
   parserShapeMatches(): Promise<boolean>;
   /** The stored prefix in order, for an adapter that must verify it before trusting a full re-read. */
-  storedMessages(offset?: number): Promise<Array<{ role: string; content: string }>>;
-  /** Fingerprints raw stored rows and conversation identity up to `count`, excluding compaction events. */
+  storedMessages(offset?: number): Promise<Array<{ role: string; content: string; messageId?: number; eventAt?: Date | null }>>;
+  /** Fingerprints raw stored rows and conversation identity up to `count`, excluding compaction events and rows the transcript lost. */
   prefixFingerprint?(count: number): Promise<string>;
   /** The adapter's resume checkpoint as last persisted, unverified. Opaque: only the adapter that wrote it may read it. */
   checkpoint?: unknown;
@@ -77,6 +77,8 @@ export interface StoredTranscript {
    * the stored history is verified against the current transcript parse.
    */
   verifyAfterCompaction?(): Promise<boolean>;
+  /** Whether an earlier capture kept messages of the session that a crash had blanked in the transcript. */
+  holdsLostMessages?(): boolean;
 }
 
 export interface ReadContext extends TranscriptLocator {
@@ -117,6 +119,8 @@ export interface TranscriptDelta {
   boundaries?: ConversationBoundary[];
   /** How many leading messages `messages` omits because they are stored. */
   sourceOffset: number;
+  /** The stored messages after the first `sourceOffset` the transcript no longer holds: a crash blanked them. */
+  lostMessageIds?: number[];
   /** Claude stored history was verified against today's full parse before its count was reused. */
   restampParserShape?: boolean;
   /** The adapter's resume checkpoint; persisted in the same transaction as the messages it accounts for. Opaque to capture. */
@@ -265,6 +269,8 @@ const claudeSource: TranscriptSource = {
     try {
       delta = await readClaudeTranscriptDelta(path, { cursor: prior, includeTrailingRecord: true, signal: ctx.signal,
         chunks: prior?.lastChunk ? { last: prior.lastChunk } : {},
+        // Every stored message was read from this file before this byte.
+        consumedOffset: cursor?.transcriptPath === path && cursor.messageCount === storedCount ? cursor.offset : undefined,
         ...(ctx.requireComplete ? { recordMatches: (record: string) => {
           try { return JSON.parse(record).uuid === ctx.captureThroughUuid; } catch { return false; }
         } } : {}),
@@ -281,13 +287,26 @@ const claudeSource: TranscriptSource = {
     const proven = savedChunks && readChunks ? () => provenMessages(savedChunks(), readChunks, storedCount) : undefined;
     const guarded = stored !== undefined && (restampParserShape || await stored.verifyAfterCompaction?.() || cursor !== undefined);
     let validated = delta.resumed || stored === undefined;
+    // Stored messages the file lost in a crash are the only copy left. They stay stored, and
+    // what follows the damage is new, unless it is no later than they are: then the bytes moved
+    // since they were read, and the damage may not cover all of them.
+    const damaged = delta.damaged && delta.damaged.messagesBefore < storedCount ? delta.damaged : undefined;
+    const lost = stored && damaged?.followed ? (await stored.storedMessages()).slice(damaged.messagesBefore) : [];
+    const lostUntil = Math.max(...lost.map((message) => message.eventAt?.getTime() ?? -Infinity));
+    const resumedAt = damaged && messages.slice(damaged.messagesBefore).find((message) => message.eventAt)?.eventAt;
+    const recovers = lost.length > 0 && !(resumedAt && Date.parse(resumedAt) <= lostUntil);
+    const prefixCount = recovers ? storedCount - lost.length : storedCount;
     // Before compaction stopped counting its own event rows, a capture after a compaction
     // sliced past as many transcript messages as the session held event rows, and the
     // corrected count then re-stored its tail. Such a history is not a prefix of the
     // transcript; appending to it would repeat the damage, so capture stalls until a rebuild.
     if (!delta.resumed && stored && (guarded || ctx.redactionKey !== undefined)) {
       try {
-        if (restampParserShape) {
+        if (recovers) {
+          claudePrefixes.delete(key);
+          await validateTranscriptRecovery({ ...stored, storedCount: prefixCount,
+            storedMessages: async () => (await stored.storedMessages()).slice(0, prefixCount) }, messages, ctx, "Claude");
+        } else if (restampParserShape) {
           claudePrefixes.delete(key);
           await validateTranscriptRecovery(stored, messages, ctx, "Claude");
         } else if (await stored.verifyAfterCompaction?.()) {
@@ -300,7 +319,13 @@ const claudeSource: TranscriptSource = {
         if (!(error instanceof TranscriptSourceError)) throw error;
         // Retain legacy count-only capture for histories the existing guard cannot
         // compare, but never bless such a history with a resumable cursor.
-        if (!guarded) {
+        if (damaged) {
+          throw new TranscriptSourceError(
+            `${error.message}. The transcript holds NUL bytes where lcm had already read messages, as a crash leaves them. ` +
+              "The stored messages are kept, and a rebuild cannot restore what the file lost; capture continues once " +
+              "the session writes after the damage, unless the transcript also changed elsewhere or what follows is no later than the lost messages",
+          );
+        } else if (!guarded) {
           validated = false;
         } else {
           throw new TranscriptSourceError(
@@ -311,7 +336,7 @@ const claudeSource: TranscriptSource = {
       }
     }
     // Only rows past the validated stored prefix: a stored row is never replaced from the stash.
-    const unstored = delta.resumed ? messages : messages.slice(storedCount);
+    const unstored = delta.resumed ? messages : messages.slice(prefixCount);
     const expanded = ctx.expandFolds ? await expandFoldedMessages(unstored, delta.toolCalls, ctx.scrub) : undefined;
     const fresh = expanded?.messages ?? unstored;
     return {
@@ -322,12 +347,15 @@ const claudeSource: TranscriptSource = {
       sessionUrlDeclarations: delta.sessionUrlDeclarations,
       toolCalls: expanded?.toolCalls ?? delta.toolCalls,
       ...(expanded && expanded.folds.expanded + expanded.folds.kept > 0 ? { folds: expanded.folds } : {}),
-      sourceOffset: storedCount,
+      sourceOffset: prefixCount,
+      ...(recovers ? { lostMessageIds: lost.flatMap((message) => message.messageId ?? []) } : {}),
       restampParserShape,
       // Without a stable redaction identity, the next capture must compare the prefix again.
       checkpoint: validated && ctx.redactionKey !== undefined && (stored || messages.length > 0)
-        ? { ...delta.cursor, redactionKey: ctx.redactionKey, toolUseModels: delta.toolUseModels, replaceToolUseModels: !delta.resumed,
-            validatedCount: !delta.resumed && stored ? storedCount : delta.cursor.messageCount,
+        ? { ...delta.cursor, redactionKey: ctx.redactionKey, toolUseModels: delta.toolUseModels,
+            // The index is the only place left that names the model of a lost call.
+            replaceToolUseModels: !delta.resumed && !recovers && !stored?.holdsLostMessages?.(),
+            validatedCount: !delta.resumed && stored ? prefixCount : delta.cursor.messageCount,
             pendingFingerprint: !delta.resumed && stored ? capturedFingerprint(fresh, ctx.scrub) : undefined,
             chunks: delta.chunks }
         : undefined,

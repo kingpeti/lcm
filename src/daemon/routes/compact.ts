@@ -310,6 +310,7 @@ async function captureTranscriptForCompact(
 ): Promise<TranscriptCaptureResult | undefined> {
   const captured = await capture.captureTranscript(input);
   if (captured) {
+    if (captured.lostMessages) log.write("warn", "compact.transcript_damaged", { cwd: input.cwd, session_id: input.sessionId, kept: captured.lostMessages });
     const sidecarPath = eventsDbPath(input.cwd, paths);
     if (existsSync(sidecarPath)) {
       try {

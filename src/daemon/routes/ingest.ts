@@ -103,7 +103,8 @@ type SubagentCounts = {
   subagents_captured: number; subagents_failed: number; subagents_precheck_errors: number;
 };
 
-type SubagentIngest = { failures: SubagentFailure[]; counts: SubagentCounts };
+/** Its damaged list names the transcripts a crash blanked under stored messages, and how many of those were kept. */
+type SubagentIngest = { failures: SubagentFailure[]; damaged: Array<{ sessionId: string; kept: number }>; counts: SubagentCounts };
 
 /** Milliseconds one `/ingest` spent in each phase, for its `ingest.timing` record. */
 type IngestTiming = { queue_ms: number; main_ms: number; discover_ms: number; subagent_ms: number };
@@ -136,6 +137,7 @@ async function ingestAllSubagents(
   runLcmMigrations(db);
   const capture = new SessionCapture(db, pid, scrubber, paths);
   const failures: SubagentFailure[] = [];
+  const damaged: SubagentIngest["damaged"] = [];
   const counts = subagentCounts(subagents.length);
   // Without a worker row no capture is refused or excluded, so a capture that reads nothing
   // writes nothing. A recorded failure is cleared only by capturing again.
@@ -161,7 +163,8 @@ async function ingestAllSubagents(
     }
     forgetSubagentGuard(cwd, paths, sub.path);
     try {
-      await capture.captureTranscript(input);
+      const captured = await capture.captureTranscript(input);
+      if (captured?.lostMessages) damaged.push({ sessionId: sub.sessionId, kept: captured.lostMessages });
       counts.subagents_captured++;
     } catch (err) {
       if (err instanceof TranscriptSourceError) {
@@ -171,7 +174,7 @@ async function ingestAllSubagents(
     }
   }
   counts.subagents_failed = failures.length;
-  return { failures, counts };
+  return { failures, damaged, counts };
 }
 
 /**
@@ -184,7 +187,7 @@ async function ingestSubagentTranscripts(
   cwd: string, dbPath: string, pid: string, subagents: DiscoveredSubagentTranscript[], scrubber: ScrubEngine, paths: LcmPaths,
   parentSessionId: string, timing: IngestTiming,
 ): Promise<SubagentIngest> {
-  if (subagents.length === 0) return { failures: [], counts: subagentCounts(0) };
+  if (subagents.length === 0) return { failures: [], damaged: [], counts: subagentCounts(0) };
 
   const queued = performance.now();
   return enqueue(pid, async () => {
@@ -493,6 +496,7 @@ export function createIngestHandler(
           }
           // A kept row stores tokenade's placeholder: the transcript no longer holds its original.
           if (captured?.folds?.kept) log.write("warn", "ingest.tokenade_folds_kept", { cwd, session_id, ...captured.folds });
+          if (captured?.lostMessages) log.write("warn", "ingest.transcript_damaged", { cwd, session_id, kept: captured.lostMessages });
           if (!written || written.records.length === 0) return { ingested: 0, totalTokens: 0 };
           const { conversationId, records, totalCounts } = written;
 
@@ -544,6 +548,9 @@ export function createIngestHandler(
           counts = subagentIngest.counts;
           for (const failure of subagentIngest.failures) {
             log.write("warn", "ingest.subagent_failed", { cwd, session_id: failure.sessionId, parent_session_id: session_id, err: failure.err });
+          }
+          for (const { sessionId, kept } of subagentIngest.damaged) {
+            log.write("warn", "ingest.transcript_damaged", { cwd, session_id: sessionId, parent_session_id: session_id, kept });
           }
           if (subagentIngest.failures.length > 0) incomplete = true;
         } catch (err) {

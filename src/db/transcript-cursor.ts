@@ -104,7 +104,7 @@ export function loadClaudeTranscriptCursor(db: DatabaseSync, conversationId: num
   const cursor = loadTranscriptCursor(db, conversationId, row.transcript_path)!;
   const trusted = row.transcript_path === path && row.claude_database_identity === databaseIdentity(db);
   const fingerprint = trusted ? cursor.fingerprint : undefined;
-  return { ...cursor, fingerprint, redactionKey: row.claude_redaction_key,
+  return { ...cursor, fingerprint, redactionKey: row.claude_redaction_key, transcriptPath: row.transcript_path,
     validatedCount: row.claude_validated_count ?? undefined, pendingFingerprint: row.claude_pending_fingerprint ?? undefined,
     ...(fingerprint === undefined ? {} : claudeTranscriptChunks(db, conversationId, fingerprint)) };
 }

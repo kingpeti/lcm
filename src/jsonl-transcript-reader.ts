@@ -86,6 +86,11 @@ export interface ReadJsonlTranscriptDeltaOptions {
    * with its cursor, and hashes nothing when that chunk does not end at the cursor.
    */
   chunks?: { last?: TranscriptChunk };
+  /**
+   * The byte an earlier read consumed records up to, even when its cursor can no longer be
+   * resumed: a full read then reports `damaged` (formats without `selectMessages` only).
+   */
+  consumedOffset?: number;
 }
 
 /** A line-aligned span of the consumed prefix, and the messages its records produced. A type, so a database row casts to it. */
@@ -156,6 +161,19 @@ export interface JsonlTranscriptDelta<M, R = JsonlTranscriptRecord<M>> {
   records?: R[];
   /** Present when chunks were asked for and the grid could be continued. */
   chunks?: TranscriptChunks;
+  damaged?: TranscriptDamage;
+}
+
+/**
+ * The byte before `consumedOffset` ended a record when it was read and is NUL now. JSON escapes
+ * NUL, so no record holds that byte: the file lost records already read, as after a crash that
+ * kept its length but not its last writes.
+ */
+export interface TranscriptDamage {
+  /** The messages read before the line that holds the NUL. */
+  messagesBefore: number;
+  /** Whether that line has been written past, so the NULs are not a write still in progress. */
+  followed: boolean;
 }
 
 interface ScanResult<R> {
@@ -164,6 +182,7 @@ interface ScanResult<R> {
   records?: R[];
   offset: number;
   recordBoundary: boolean;
+  damaged?: TranscriptDamage;
 }
 
 function isNonNegativeInteger(value: number): boolean {
@@ -311,6 +330,7 @@ async function scanRecords<M, R extends JsonlTranscriptRecord<M>>(
   initialRecordBoundary: boolean,
   signal?: AbortSignal,
   grid?: ChunkGrid,
+  damagedByte?: number,
 ): Promise<ScanResult<R>> {
   const messages: ParsedMessage[] = [];
   const records: R[] = [];
@@ -330,6 +350,7 @@ async function scanRecords<M, R extends JsonlTranscriptRecord<M>>(
   let committedOffset = startOffset;
   let recordBoundary = initialRecordBoundary;
   let bytesSinceYield = 0;
+  let damaged: TranscriptDamage | undefined;
 
   while (position < snapshotSize) {
     signal?.throwIfAborted();
@@ -349,8 +370,10 @@ async function scanRecords<M, R extends JsonlTranscriptRecord<M>>(
 
       signal?.throwIfAborted();
       const messagesBefore = messages.length;
-      take(parseCompleteRecord(format, decodeRecord(format, pending, pendingLength, pendingOffset), pendingOffset));
       const nextOffset = position + index + 1;
+      if (damaged) damaged.followed ||= pendingLength > 0;
+      else if (damagedByte !== undefined && damagedByte < nextOffset) damaged = { messagesBefore, followed: false };
+      take(parseCompleteRecord(format, decodeRecord(format, pending, pendingLength, pendingOffset), pendingOffset));
       if (grid) {
         for (const part of pending) grid.open.hash.update(part);
         grid.open.hash.update(NEWLINE);
@@ -382,16 +405,19 @@ async function scanRecords<M, R extends JsonlTranscriptRecord<M>>(
 
   // A final record without a newline can still grow, so it belongs to no chunk.
   if (grid && committedOffset > grid.open.start) closeChunk(grid, committedOffset);
+  if (damagedByte !== undefined) damaged ??= { messagesBefore: messages.length, followed: false };
   if (pendingLength > 0 && includeTrailingRecord && position === snapshotSize) {
     const record = decodeRecord(format, pending, pendingLength, pendingOffset);
     if (!format.isCompleteTrailingRecord || format.isCompleteTrailingRecord(record)) {
       take(parseCompleteRecord(format, record, pendingOffset));
       committedOffset = position;
       recordBoundary = false;
+      // A complete record holds no NUL, so it is not on the damaged line.
+      if (damaged) damaged.followed = true;
     }
   }
 
-  if (!format.selectMessages) return { messages, toolCalls, offset: committedOffset, recordBoundary };
+  if (!format.selectMessages) return { messages, toolCalls, offset: committedOffset, recordBoundary, damaged };
   return { messages: format.selectMessages(records), toolCalls: format.selectToolCalls?.(records) ?? toolCalls, records, offset: committedOffset, recordBoundary };
 }
 
@@ -485,6 +511,9 @@ export async function readJsonlTranscriptDelta<M, R extends JsonlTranscriptRecor
       : await fingerprintPrefix(handle, guardOffset, format);
     const sessionMeta = format.hasSessionMeta === false ? undefined : await readSessionMeta(handle, format, snapshotSize);
     const startOffset = resumed ? options.cursor!.offset : 0;
+    const lastConsumed = (options.consumedOffset ?? 0) - 1;
+    const damagedByte = !resumed && lastConsumed >= 0 && lastConsumed < snapshotSize &&
+      await readExactlyOneByte(handle, lastConsumed, format.label) === 0 ? lastConsumed : undefined;
     if (options.chunks && format.selectMessages) throw new Error(`${format.label} transcript messages are not record-local`);
     const grid = options.chunks
       ? await startChunkGrid(handle, resumed ? options.cursor : undefined, options.chunks.last, format.label)
@@ -508,6 +537,7 @@ export async function readJsonlTranscriptDelta<M, R extends JsonlTranscriptRecor
       resumed ? options.cursor!.recordBoundary : startOffset === 0,
       options.signal,
       grid,
+      damagedByte,
     );
     options.signal?.throwIfAborted();
     if (options.recordMatches && !recordMatched && startOffset > 0) {
@@ -535,6 +565,7 @@ export async function readJsonlTranscriptDelta<M, R extends JsonlTranscriptRecor
       toolCalls: scan.toolCalls,
       records: scan.records,
       ...(chunks ? { chunks } : {}),
+      ...(scan.damaged ? { damaged: scan.damaged } : {}),
       cursor: {
         offset: scan.offset,
         messageCount: initialMessageCount + scan.messages.length,
