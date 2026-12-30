@@ -1,7 +1,8 @@
 # kp.8 release scope
 
-Planned contents of the next fork release after `v0.16.0-kp.7`. Items not marked
-done are not implemented yet. Line numbers refer to `v0.16.0-kp.7` (`16d0205`).
+Planned contents of the fork release after `v0.16.0-kp.7`. `v0.16.0-kp.8` ships the
+prerequisite and the items marked done; the others are not implemented yet and move
+to the next release. Line numbers refer to `v0.16.0-kp.7` (`16d0205`).
 
 ## Prerequisite
 
